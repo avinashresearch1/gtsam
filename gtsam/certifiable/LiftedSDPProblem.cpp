@@ -77,6 +77,7 @@ mf::Variable::t SliceView(const mf::Variable::t& sdpVariable, int r0, int r1,
 struct MosekSolveSummary {
   bool solved = false;
   mf::ProblemStatus problemStatus;
+  mf::SolutionStatus solutionStatus;
   double optimizerTimeSeconds;
 };
 
@@ -127,6 +128,7 @@ MosekSolveSummary SolveMosekModel(
   MosekSolveSummary summary;
   M->solve();
   summary.problemStatus = M->getProblemStatus();
+  summary.solutionStatus = M->getPrimalSolutionStatus();
   summary.optimizerTimeSeconds = M->getSolverDoubleInfo("optimizerTime");
   summary.solved = true;
 
@@ -897,6 +899,16 @@ std::string LiftedSDPProblem<MonolithicSDP, MosekSDPSolver>::problemStatus()
   return out.str();
 }
 
+std::string LiftedSDPProblem<MonolithicSDP, MosekSDPSolver>::solutionStatus()
+    const {
+  if (!impl_->lastSolveSummary.solved) {
+    throw std::runtime_error("solutionStatus: solve() has not been called.");
+  }
+  std::ostringstream out;
+  out << impl_->lastSolveSummary.solutionStatus;
+  return out.str();
+}
+
 double LiftedSDPProblem<MonolithicSDP, MosekSDPSolver>::solveTimeSeconds()
     const {
   if (!impl_->lastSolveSummary.solved) {
@@ -981,6 +993,16 @@ std::string LiftedSDPProblem<ChordalSDP, MosekSDPSolver>::problemStatus()
   }
   std::ostringstream out;
   out << impl_->lastSolveSummary.problemStatus;
+  return out.str();
+}
+
+std::string LiftedSDPProblem<ChordalSDP, MosekSDPSolver>::solutionStatus()
+    const {
+  if (!impl_->lastSolveSummary.solved) {
+    throw std::runtime_error("solutionStatus: solve() has not been called.");
+  }
+  std::ostringstream out;
+  out << impl_->lastSolveSummary.solutionStatus;
   return out.str();
 }
 

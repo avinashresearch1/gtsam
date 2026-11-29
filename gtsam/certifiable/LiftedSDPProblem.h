@@ -103,6 +103,13 @@ class GTSAM_EXPORT LiftedSDPProblem<MonolithicSDP, MosekSDPSolver> {
   /// Return the MOSEK problem status after solve().
   std::string problemStatus() const;
 
+  /**
+   * Return MOSEK's primal solution status after solve(): Optimal when MOSEK
+   * converged, and Unknown when it stopped early, for example at its time
+   * limit.
+   */
+  std::string solutionStatus() const;
+
   /// Return MOSEK's optimizer time in seconds after solve().
   double solveTimeSeconds() const;
 
@@ -172,6 +179,13 @@ class GTSAM_EXPORT LiftedSDPProblem<ChordalSDP, MosekSDPSolver> {
 
   /// Return the MOSEK problem status after solve().
   std::string problemStatus() const;
+
+  /**
+   * Return MOSEK's primal solution status after solve(): Optimal when MOSEK
+   * converged, and Unknown when it stopped early, for example at its time
+   * limit.
+   */
+  std::string solutionStatus() const;
 
   /// Return MOSEK's optimizer time in seconds after solve().
   double solveTimeSeconds() const;

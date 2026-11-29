@@ -335,6 +335,32 @@ TEST(LiftedSDPs, RecoveryQueriesRequireSolve) {
   CHECK_EXCEPTION(chordal.variableEVRs(), std::runtime_error);
 }
 
+// The solution status is Optimal after a converged solve and Unknown after one
+// stopped early, for both formulations, and is unavailable before a solve.
+TEST(LiftedSDPs, SolutionStatus) {
+  const std::vector<Pose2> groundTruth =
+      lifted_sdp_tests::Pose2RingPoses(kNumPoses);
+  const QcqpProblem problem(ExactPoseRingGraph(groundTruth, 9));
+  LiftedSDPProblem<MonolithicSDP, MosekSDPSolver> monolithic(problem);
+  LiftedSDPProblem<ChordalSDP, MosekSDPSolver> chordal(
+      problem, ChordalOrderingType::Metis);
+
+  CHECK_EXCEPTION(monolithic.solutionStatus(), std::runtime_error);
+  CHECK_EXCEPTION(chordal.solutionStatus(), std::runtime_error);
+
+  EXPECT(monolithic.solve());
+  EXPECT(chordal.solve());
+  EXPECT(monolithic.solutionStatus() == "SolutionStatus::Optimal");
+  EXPECT(chordal.solutionStatus() == "SolutionStatus::Optimal");
+
+  // A zero time limit stops MOSEK before it converges.
+  const std::map<std::string, double> noTime{{"optimizerMaxTime", 0.0}};
+  EXPECT(monolithic.solve(noTime));
+  EXPECT(chordal.solve(noTime));
+  EXPECT(monolithic.solutionStatus() == "SolutionStatus::Unknown");
+  EXPECT(chordal.solutionStatus() == "SolutionStatus::Unknown");
+}
+
 // Verifies rank-one Pose2 slices and matching monolithic/chordal solutions.
 TEST(LiftedSDPs, Pose2_MonolithicAndChordal) {
   const std::vector<Pose2> groundTruth =
