@@ -194,9 +194,12 @@ class TestMosekCertifiableWrappers(unittest.TestCase):
             solver.qcqpValues()
         with self.assertRaises(RuntimeError):
             solver.variableEVRs()
+        with self.assertRaises(RuntimeError):
+            solver.solutionStatus()
 
         self.assertTrue(solver.solve())
         self.assertTrue(solver.problemStatus())
+        self.assertEqual(solver.solutionStatus(), "SolutionStatus::Optimal")
         self.assertTrue(np.isfinite(solver.objectiveValue()))
         self.assertGreaterEqual(solver.solveTimeSeconds(), 0.0)
 

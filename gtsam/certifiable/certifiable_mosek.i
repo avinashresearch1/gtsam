@@ -29,6 +29,7 @@ class MosekMonolithicSDP {
           std::map<std::string, double>());
   double objectiveValue() const;
   std::string problemStatus() const;
+  std::string solutionStatus() const;
   double solveTimeSeconds() const;
 
   gtsam::Values qcqpValues() const;
@@ -49,6 +50,7 @@ class MosekChordalSDP {
           std::map<std::string, double>());
   double objectiveValue() const;
   std::string problemStatus() const;
+  std::string solutionStatus() const;
   double solveTimeSeconds() const;
 
   gtsam::Values qcqpValues() const;
