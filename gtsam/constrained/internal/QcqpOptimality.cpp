@@ -25,6 +25,58 @@
 namespace gtsam {
 namespace internal {
 
+namespace {
+
+/* ************************************************************************* */
+// Hessian of a quadratic residual, which a GreaterEqual descriptor negates.
+// Only sym(A) contributes to trace(X' A X).
+Matrix residualHessian(const QuadraticConstraint& constraint) {
+  const bool negated =
+      constraint.sense() == QuadraticConstraint::Sense::GreaterEqual;
+  const Matrix& A = constraint.A();
+  return (negated ? -1.0 : 1.0) * (A + A.transpose());
+}
+
+/* ************************************************************************* */
+// Find multipliers delta for the constraints on one variable that turn one
+// solution of the stationarity equation into another, because J' delta = 0, and
+// that add a positive semidefinite P = sum_m delta_m Hessian(h_m) to the
+// Hessian of the Lagrangian. This only tries the P closest to the identity, and
+// returns zero if it has a negative eigenvalue.
+Vector penaltyMultipliers(const NonlinearEqualityConstraints& constraints,
+                          const std::vector<size_t>& indices,
+                          const Matrix& nullSpace, DenseIndex dim) {
+  // One vectorized Hessian per row of J, zero for linear constraints.
+  Matrix hessians = Matrix::Zero(dim * dim, nullSpace.rows());
+  DenseIndex row = 0;
+  for (size_t m : indices) {
+    if (const auto* quadratic =
+            dynamic_cast<const QuadraticEqualityConstraintFactor*>(
+                constraints[m].get())) {
+      const Matrix H = residualHessian(quadratic->quadraticConstraint());
+      hessians.col(row) = Eigen::Map<const Vector>(H.data(), H.size());
+    }
+    row += constraints[m]->dim();
+  }
+
+  // Least squares, with a ridge that excludes null vectors without curvature.
+  const Matrix I = Matrix::Identity(dim, dim);
+  const Matrix basis = hessians * nullSpace;
+  Matrix gram = basis.transpose() * basis;
+  gram.diagonal().array() += 1e-12 * hessians.squaredNorm();
+  const Vector traces =
+      basis.transpose() * Eigen::Map<const Vector>(I.data(), I.size());
+  const Vector delta = nullSpace * gram.ldlt().solve(traces);
+
+  const Vector P = hessians * delta;
+  const Matrix shifted =
+      Eigen::Map<const Matrix>(P.data(), dim, dim) + 1e-12 * I;
+  if (shifted.llt().info() == Eigen::Success) return delta;
+  return Vector::Zero(delta.size());
+}
+
+}  // namespace
+
 /* ************************************************************************* */
 void appendSymmetricBlock(const Eigen::Ref<const Matrix>& block, size_t row,
                           size_t column, Triplets* triplets) {
@@ -45,18 +97,15 @@ void appendSymmetricBlock(const Eigen::Ref<const Matrix>& block, size_t row,
 void appendMultiplierTerm(const QuadraticEqualityConstraintFactor& factor,
                           double lambda, size_t offset, Triplets* triplets) {
   const QuadraticConstraint& constraint = factor.quadraticConstraint();
-  const bool negated =
-      constraint.sense() == QuadraticConstraint::Sense::GreaterEqual;
-  const double scale = (negated ? -0.5 : 0.5) * lambda / constraint.sigma();
-  // Only sym(A) contributes to trace(X' A X).
-  const Matrix& A = constraint.A();
-  appendSymmetricBlock(scale * (A + A.transpose()), offset, offset, triplets);
+  const double scale = 0.5 * lambda / constraint.sigma();
+  appendSymmetricBlock(scale * residualHessian(constraint), offset, offset,
+                       triplets);
 }
 
 /* ************************************************************************* */
 LeastSquaresMultipliers leastSquaresMultipliers(
     const NonlinearEqualityConstraints& constraints, const Values& values,
-    VectorValues costGradient, double rankTolerance) {
+    VectorValues costGradient, double rankTolerance, double penalty) {
   LeastSquaresMultipliers result;
   result.lambda.resize(constraints.size());
   result.residual = std::move(costGradient);
@@ -85,8 +134,17 @@ LeastSquaresMultipliers leastSquaresMultipliers(
     Eigen::CompleteOrthogonalDecomposition<Matrix> qr;
     qr.setThreshold(rankTolerance);
     qr.compute(J.transpose());
-    if (qr.rank() < J.rows()) result.independent = false;
-    const Vector lambda = qr.solve(-residual);
+    Vector lambda = qr.solve(-residual);
+    const DenseIndex nullity = J.rows() - qr.rank();
+    if (nullity > 0) {
+      result.independent = false;
+      if (penalty > 0.0) {
+        const Matrix nullSpace =
+            qr.colsPermutation() * qr.matrixZ().transpose().rightCols(nullity);
+        lambda += penalty *
+                  penaltyMultipliers(constraints, indices, nullSpace, J.cols());
+      }
+    }
     residual += J.transpose() * lambda;
 
     // lambda' h = (sigma * lambda)' (h / sigma). A zero sigma is a hard

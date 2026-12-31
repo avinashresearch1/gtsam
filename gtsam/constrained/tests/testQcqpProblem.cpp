@@ -32,6 +32,7 @@
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/FrobeniusFactor.h>
 
+#include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2143,6 +2144,147 @@ TEST(QcqpProblem, CertifyReportsDependentConstraints) {
     EXPECT(!result.certified());
     EXPECT_DOUBLES_EQUAL(0.0, result.primalResidual, 1e-9);
   }
+}
+
+QcqpCertificateTolerances AllowNonuniqueMultipliers() {
+  QcqpCertificateTolerances tolerances;
+  tolerances.allowNonuniqueMultipliers = true;
+  return tolerances;
+}
+
+// Gradient and Hessian of the Lagrangian f + sum_m lambda_m' h_m / sigma_m at
+// the candidate. It is quadratic, so unit steps give them exactly from values
+// of the problem's own factors.
+std::pair<Vector, Matrix> LagrangianDerivatives(
+    const QcqpProblem& problem, const Values& candidate,
+    const std::vector<Vector>& multipliers) {
+  VectorValues::Dims dims;
+  DenseIndex n = 0;
+  for (const auto& [key, zero] : candidate.zeroVectors()) {
+    dims[key] = zero.size();
+    n += zero.size();
+  }
+  const auto lagrangian = [&](const Vector& step) {
+    const Values x = candidate.retract(VectorValues(step, dims));
+    double value = problem.costs().error(x);
+    for (size_t m = 0; m < multipliers.size(); ++m) {
+      value += multipliers[m].dot(problem.eConstraints()[m]->whitenedError(x));
+    }
+    return value;
+  };
+
+  const Matrix I = Matrix::Identity(n, n);
+  const double center = lagrangian(Vector::Zero(n));
+  Vector forward(n), gradient(n);
+  Matrix hessian(n, n);
+  for (DenseIndex i = 0; i < n; ++i) {
+    forward(i) = lagrangian(I.col(i));
+    gradient(i) = 0.5 * (forward(i) - lagrangian(-I.col(i)));
+    for (DenseIndex j = 0; j <= i; ++j) {
+      hessian(i, j) = hessian(j, i) =
+          lagrangian(I.col(i) + I.col(j)) - forward(i) - forward(j) + center;
+    }
+  }
+  return {gradient, hessian};
+}
+
+// The library's lift of a noisy ring is certified as it is, prior included, by
+// one of its many multiplier vectors. The least-norm vector would not do. The
+// one that passes adds 0.5 tau ||R - R0||^2 for the rotation R0 that the prior
+// fixes, with tau the largest diagonal entry of the costs' Hessian.
+TEST(QcqpProblem, NonuniqueMultipliersCertifyPose3Ring) {
+  const Pose3Ring ring(5, 0.05);
+  const QcqpProblem problem(ring.graph);
+  const Values candidate = Lift(ring.optimize());
+  const auto usual = problem.certify(candidate);
+  EXPECT(usual.status == Status::RankDeficient);
+  EXPECT(!usual.positiveSemidefinite);
+
+  const auto result = problem.certify(candidate, AllowNonuniqueMultipliers());
+  EXPECT(result.certified());
+  EXPECT_DOUBLES_EQUAL(0.0, result.primalResidual, 1e-9);
+  const auto [gradient, hessian] =
+      LagrangianDerivatives(problem, candidate, result.multipliers);
+  EXPECT_DOUBLES_EQUAL(0.0, gradient.cwiseAbs().maxCoeff(), 1e-4);
+  const Eigen::SelfAdjointEigenSolver<Matrix> eigen(hessian);
+  EXPECT(eigen.eigenvalues()(0) > -1e-6);
+
+  const double tau = problem.costs()
+                         .linearize(candidate)
+                         ->hessianDiagonal()
+                         .vector()
+                         .maxCoeff();
+  Matrix expected =
+      LagrangianDerivatives(problem, candidate, usual.multipliers).second;
+  expected.diagonal().head<9>().array() += tau;
+  EXPECT(assert_equal(expected, hessian, 1e-6));
+}
+
+// The Pose2 lift states det(R) = 1 besides R R' = I. Together they penalize
+// reflections, also at the poses without a prior.
+TEST(QcqpProblem, NonuniqueMultipliersCertifyPose2Ring) {
+  constexpr size_t N = 5;
+  const Pose2 step(2.0, 0.0, 2.0 * M_PI / static_cast<double>(N));
+  NonlinearFactorGraph graph;
+  graph.emplace_shared<FrobeniusPrior<Pose2>>(0, I_3x3,
+                                              noiseModel::Constrained::All(9));
+  Values start;
+  start.insert(0, Pose2());
+  for (size_t i = 0; i < N; ++i) {
+    const Vector3 noise = Perturbation(i, 0.05).head<3>();
+    graph.emplace_shared<FrobeniusBetweenFactor<Pose2>>(
+        i, (i + 1) % N, step.retract(noise),
+        noiseModel::Isotropic::Sigma(3, 0.1));
+    if (i > 0) start.insert(i, start.at<Pose2>(i - 1).compose(step));
+  }
+  LevenbergMarquardtParams params;
+  params.relativeErrorTol = 1e-9;
+  params.absoluteErrorTol = 1e-9;
+  const Values solution =
+      LevenbergMarquardtOptimizer(graph, start, params).optimize();
+
+  Values candidate;
+  for (const auto& [key, pose] : solution.extract<Pose2>()) {
+    insertQcqpValue(key, pose, candidate);
+  }
+  const QcqpProblem problem(graph);
+  const auto usual = problem.certify(candidate);
+  EXPECT(usual.status == Status::RankDeficient);
+  EXPECT(!usual.positiveSemidefinite);
+  EXPECT(problem.certify(candidate, AllowNonuniqueMultipliers()).certified());
+}
+
+// A noise-free ring that turns twice is feasible and, by symmetry, stationary.
+// It is not optimal, so no multipliers may certify it. Allowing nonunique ones
+// does not relax the other checks either.
+TEST(QcqpProblem, NonuniqueMultipliersKeepEveryCheck) {
+  const Pose3Ring ring(5);
+  const QcqpProblem problem(ring.graph);
+  const auto certify = [&](const Values& candidate) {
+    return problem.certify(candidate, AllowNonuniqueMultipliers());
+  };
+  Values twoTurns;
+  twoTurns.insert(Symbol('x', 0), Pose3());
+  const Pose3 step(Rot3::Rz(0.8 * M_PI), Point3(2.0, 0.0, 0.0));
+  for (size_t i = 1; i < 5; ++i) {
+    const Pose3 previous = twoTurns.at<Pose3>(Symbol('x', i - 1));
+    twoTurns.insert(Symbol('x', i), previous.compose(step));
+  }
+  EXPECT(ring.graph.error(twoTurns) > 1.0);
+  const auto rejected = certify(Lift(twoTurns));
+  EXPECT(rejected.status == Status::NotPositiveSemidefinite);
+  EXPECT_DOUBLES_EQUAL(0.0, rejected.primalResidual, 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, rejected.stationarityResidual, 1e-9);
+
+  EXPECT(certify(Lift(ring.perturbed(0.0))).certified());
+  EXPECT(certify(Lift(ring.perturbed(0.05))).status == Status::NotStationary);
+  const Key key = Symbol('x', 2);
+  Values invalid = Lift(ring.perturbed(0.0));
+  invalid.update(key, Matrix(1.01 * invalid.at<Matrix>(key)));
+  EXPECT(certify(invalid).status == Status::Infeasible);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  invalid.update(key, Matrix(Matrix::Constant(12, 1, nan)));
+  EXPECT(!certify(invalid).certified());
 }
 
 // A scaled pose violates its unit-length equations, and NaN satisfies nothing.
