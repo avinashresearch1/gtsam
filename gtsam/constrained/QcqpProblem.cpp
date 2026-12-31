@@ -68,8 +68,29 @@ double maxAbs(const Vector& v) {
 }
 
 /* ************************************************************************* */
+// Steps from x to the value v of every variable that a constraint x = v fixes.
+VectorValues stepsToFixedValues(const NonlinearEqualityConstraints& constraints,
+                                const Values& x) {
+  VectorValues steps;
+  for (const auto& constraint : constraints) {
+    const auto* linear =
+        dynamic_cast<const LinearEqualityConstraintFactor*>(constraint.get());
+    if (!linear || linear->size() != 1) continue;
+    std::vector<Matrix> J(1);
+    const Vector residual = linear->unwhitenedError(x, &J);
+    // The residual is x - v if J is the identity. A rectangular [I 0] also
+    // passes isIdentity, but it fixes only part of the variable.
+    if (J[0].rows() == J[0].cols() && J[0].isIdentity(0.0)) {
+      steps.tryInsert(linear->front(), -residual);
+    }
+  }
+  return steps;
+}
+
+/* ************************************************************************* */
 // Hessian Q + 2 sum_m (lambda_m / sigma_m) A_m of the Lagrangian, with one
-// block per entry of the gradient, in the same order.
+// block per entry of the gradient, in the same order. Variables without an
+// entry are constant.
 Eigen::SparseMatrix<double> lagrangianHessian(
     const QcqpProblem& problem, const std::vector<Vector>& multipliers,
     const VectorValues& gradient) {
@@ -85,10 +106,13 @@ Eigen::SparseMatrix<double> lagrangianHessian(
     const auto& hessian = static_cast<const QpCost&>(*factor).hessianFactor();
     const KeyVector& keys = hessian.keys();
     for (size_t i = 0; i < keys.size(); ++i) {
+      const auto row = offsets.find(keys[i]);
+      if (row == offsets.end()) continue;
       for (size_t j = i; j < keys.size(); ++j) {
+        const auto column = offsets.find(keys[j]);
+        if (column == offsets.end()) continue;
         internal::appendSymmetricBlock(hessian.info().blockView(i, j),
-                                       offsets.at(keys[i]), offsets.at(keys[j]),
-                                       &triplets);
+                                       row->second, column->second, &triplets);
       }
     }
   }
@@ -97,9 +121,10 @@ Eigen::SparseMatrix<double> lagrangianHessian(
         dynamic_cast<const QuadraticEqualityConstraintFactor*>(
             problem.eConstraints()[m].get());
     if (!quadratic) continue;  // Linear equalities have no curvature.
-    internal::appendMultiplierTerm(
-        *quadratic, 2.0 * multipliers[m](0),
-        offsets.at(quadratic->quadraticConstraint().key()), &triplets);
+    const auto offset = offsets.find(quadratic->quadraticConstraint().key());
+    if (offset == offsets.end()) continue;
+    internal::appendMultiplierTerm(*quadratic, 2.0 * multipliers[m](0),
+                                   offset->second, &triplets);
   }
 
   const int size = static_cast<int>(dim);
@@ -200,14 +225,23 @@ QcqpCertificate QcqpProblem::certify(
   result.primalResidual =
       maxAbs(eqConstraints_.violationVector(candidate, false));
 
+  // All feasible points agree on a variable that a constraint x = v fixes.
+  // Substitute v, and check the gradient and Hessian on the others only.
+  VectorValues fixed;
+  if (tolerances.allowNonuniqueMultipliers) {
+    fixed = stepsToFixedValues(eqConstraints_, candidate);
+  }
+  const Values point = candidate.retract(fixed);
+
   // Cost gradient Q x - g, including variables that only constraints involve.
-  VectorValues gradient = costs_.linearize(candidate)->gradientAtZero();
+  VectorValues gradient = costs_.linearize(point)->gradientAtZero();
   for (Key key : eqConstraints_.keys()) {
-    gradient.tryInsert(key, Vector::Zero(candidate.at(key).dim()));
+    gradient.tryInsert(key, Vector::Zero(point.at(key).dim()));
   }
   auto solution = internal::leastSquaresMultipliers(
-      eqConstraints_, candidate, std::move(gradient), tolerances.rank);
+      eqConstraints_, point, std::move(gradient), tolerances.rank);
   result.multipliers = std::move(solution.lambda);
+  for (const auto& [key, step] : fixed) solution.residual.erase(key);
   result.stationarityResidual = maxAbs(solution.residual.vector());
 
   result.positiveSemidefinite = internal::isPositiveSemidefinite(
@@ -217,7 +251,7 @@ QcqpCertificate QcqpProblem::certify(
   using Status = QcqpCertificate::Status;
   if (!(result.primalResidual <= tolerances.primalFeasibility)) {
     result.status = Status::Infeasible;
-  } else if (!solution.independent) {
+  } else if (!solution.independent && !tolerances.allowNonuniqueMultipliers) {
     result.status = Status::RankDeficient;
   } else if (!(result.stationarityResidual <= tolerances.stationarity)) {
     result.status = Status::NotStationary;

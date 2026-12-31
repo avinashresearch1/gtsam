@@ -241,7 +241,7 @@ Values extractQcqpValues(const Values& qcqpValues) {
   return typedValues;
 }
 
-/// Tolerances of the checks in QcqpProblem::certify, all absolute except rank.
+/// Options of QcqpProblem::certify. All tolerances are absolute except rank.
 struct QcqpCertificateTolerances {
   /// Largest equality residual accepted as feasible.
   double primalFeasibility = 1e-5;
@@ -257,6 +257,11 @@ struct QcqpCertificateTolerances {
   /// it shows that f(x) >= f(candidate) - 0.5 epsilon ||x - candidate||^2 for
   /// every feasible x, given exact feasibility and stationarity.
   double dualFeasibility = 1e-6;
+  /// Substitute the variables that a constraint x = v fixes, which leaves them
+  /// out of the gradient and Hessian checks. Then accept the least-norm
+  /// multipliers if constraint gradients are dependent, instead of reporting
+  /// RankDeficient.
+  bool allowNonuniqueMultipliers = false;
 };
 
 /// Result of QcqpProblem::certify.
@@ -274,7 +279,8 @@ struct QcqpCertificate {
   Status status = Status::Infeasible;
   /// Multipliers of the whitened equality residuals h / sigma, in the order of
   /// eConstraints(), as in AugmentedLagrangianState::lambdaEq. Dependent
-  /// constraint gradients admit others, and these have the least norm.
+  /// constraint gradients admit others. Divided by sigma, these have the least
+  /// norm.
   std::vector<Vector> multipliers;
   /// Largest absolute equality residual h, without whitening.
   double primalResidual = 0.0;
@@ -363,10 +369,15 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
    * The multipliers are unique only if the constraint gradients at the
    * candidate are independent, and the result is RankDeficient otherwise. The
    * constraints that QcqpProblem(graph) creates for Pose2, Rot3 and Pose3 are
-   * dependent. To certify these types, state an equivalent independent set.
+   * dependent. To certify these types, state an equivalent independent set, or
+   * set allowNonuniqueMultipliers. One vector of multipliers that passes the
+   * checks is a proof, unique or not, and this option tries that of least norm.
+   * It first substitutes every variable that a constraint x = v fixes, such as
+   * a pose with a hard prior. All feasible points agree on these variables, so
+   * only the gradient and the Hessian on the others matter.
    *
    * @param candidate Vector or one-column Matrix value for every variable.
-   * @param tolerances One tolerance per check.
+   * @param tolerances One tolerance per check, and the option above.
    * @throws std::invalid_argument if the problem has inequality constraints,
    * equality constraints that are not quadratic or linear or that involve
    * several variables, matrix variables, or costs other than QpCost.
