@@ -32,6 +32,7 @@
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/FrobeniusFactor.h>
 
+#include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2143,6 +2144,181 @@ TEST(QcqpProblem, CertifyReportsDependentConstraints) {
     EXPECT(!result.certified());
     EXPECT_DOUBLES_EQUAL(0.0, result.primalResidual, 1e-9);
   }
+}
+
+QcqpCertificateTolerances AllowNonuniqueMultipliers() {
+  QcqpCertificateTolerances tolerances;
+  tolerances.allowNonuniqueMultipliers = true;
+  return tolerances;
+}
+
+// Gradient and Hessian of the Lagrangian f + sum_m lambda_m' h_m / sigma_m at
+// the candidate. It is quadratic, so unit steps give them exactly from values
+// of the problem's own factors.
+std::pair<Vector, Matrix> LagrangianDerivatives(
+    const QcqpProblem& problem, const Values& candidate,
+    const std::vector<Vector>& multipliers) {
+  VectorValues::Dims dims;
+  DenseIndex n = 0;
+  for (const auto& [key, zero] : candidate.zeroVectors()) {
+    dims[key] = zero.size();
+    n += zero.size();
+  }
+  const auto lagrangian = [&](const Vector& step) {
+    const Values x = candidate.retract(VectorValues(step, dims));
+    double value = problem.costs().error(x);
+    for (size_t m = 0; m < multipliers.size(); ++m) {
+      value += multipliers[m].dot(problem.eConstraints()[m]->whitenedError(x));
+    }
+    return value;
+  };
+
+  const Matrix I = Matrix::Identity(n, n);
+  const double center = lagrangian(Vector::Zero(n));
+  Vector forward(n), gradient(n);
+  Matrix hessian(n, n);
+  for (DenseIndex i = 0; i < n; ++i) {
+    forward(i) = lagrangian(I.col(i));
+    gradient(i) = 0.5 * (forward(i) - lagrangian(-I.col(i)));
+    for (DenseIndex j = 0; j <= i; ++j) {
+      hessian(i, j) = hessian(j, i) =
+          lagrangian(I.col(i) + I.col(j)) - forward(i) - forward(j) + center;
+    }
+  }
+  return {gradient, hessian};
+}
+
+// The unmodified lift of a noisy ring is certified, with all nine equations per
+// rotation and the hard prior. The multipliers cancel the whole gradient. The
+// Hessian has a negative eigenvalue, but not on the poses that can move.
+TEST(QcqpProblem, CertifiesUnmodifiedPose3Ring) {
+  const Pose3Ring ring(5, 0.05);
+  const QcqpProblem problem(ring.graph);
+  const Values candidate = Lift(ring.optimize());
+  EXPECT(problem.certify(candidate).status == Status::RankDeficient);
+
+  const auto result = problem.certify(candidate, AllowNonuniqueMultipliers());
+  EXPECT(result.certified());
+  const auto [gradient, hessian] =
+      LagrangianDerivatives(problem, candidate, result.multipliers);
+  EXPECT_DOUBLES_EQUAL(0.0, gradient.cwiseAbs().maxCoeff(), 1e-4);
+  const Matrix free = hessian.bottomRightCorner(48, 48);
+  using Eigensolver = Eigen::SelfAdjointEigenSolver<Matrix>;
+  EXPECT(Eigensolver(hessian).eigenvalues()(0) < -1e-3);
+  EXPECT(Eigensolver(free).eigenvalues()(0) > 1.0);
+}
+
+// Any variable can be fixed, at any value. The gradient belongs to that value.
+// At the candidate's own, which is off by less than the feasibility tolerance,
+// the neighbors would have a gradient of 9e-6 / sigma^2 = 9e-4.
+TEST(QcqpProblem, CertifySubstitutesFixedValue) {
+  const Pose3Ring ring(5, 0.05);
+  const Key key = Symbol('x', 3);
+  const Pose3 target(Rot3::RzRyRx(0.4, -0.9, 2.0), Point3(-3.0, 1.0, 5.0));
+  NonlinearFactorGraph graph(ring.graph.begin() + 1, ring.graph.end());
+  graph.emplace_shared<FrobeniusPrior<Pose3>>(key, target.matrix(),
+                                              noiseModel::Constrained::All(16));
+  const Values solution = ring.optimize();
+  const Pose3 motion = target * solution.at<Pose3>(key).inverse();
+  Values poses;
+  for (const auto& [k, pose] : solution.extract<Pose3>()) {
+    poses.insert(k, motion * pose);
+  }
+
+  const QcqpProblem problem(graph);
+  Values candidate = Lift(poses);
+  EXPECT(problem.certify(candidate, AllowNonuniqueMultipliers()).certified());
+  candidate.update(
+      key, Matrix(candidate.at<Matrix>(key) + 9e-6 * Vector::Unit(12, 11)));
+  const auto result = problem.certify(candidate, AllowNonuniqueMultipliers());
+  EXPECT(result.certified());
+  EXPECT_DOUBLES_EQUAL(9e-6, result.primalResidual, 1e-9);
+}
+
+// Substitution hides no violated constraint of a fixed variable: a candidate
+// away from the prior, a prior that is not a pose, a second prior that
+// contradicts the first, or NaN.
+TEST(QcqpProblem, CertifyChecksFixedVariables) {
+  const Pose3Ring ring(5);
+  const Key key = Symbol('x', 0);
+  const auto status = [](const NonlinearFactorGraph& graph,
+                         const Values& candidate) {
+    return QcqpProblem(graph)
+        .certify(candidate, AllowNonuniqueMultipliers())
+        .status;
+  };
+  const auto model = noiseModel::Constrained::All(16);
+  const Values truth = Lift(ring.perturbed(0.0));
+  EXPECT(status(ring.graph, truth) == Status::Certified);
+  Values away = truth;
+  away.update(key, Matrix(truth.at<Matrix>(key) + 1e-3 * Vector::Unit(12, 11)));
+  EXPECT(status(ring.graph, away) == Status::Infeasible);
+
+  const NonlinearFactorGraph edges(ring.graph.begin() + 1, ring.graph.end());
+  NonlinearFactorGraph scaled = edges;
+  Matrix4 notPose = I_4x4;
+  notPose.topLeftCorner<3, 3>() *= 1.1;
+  scaled.emplace_shared<FrobeniusPrior<Pose3>>(key, notPose, model);
+  Values stretched = truth;
+  stretched.update(key, Matrix(1.1 * truth.at<Matrix>(key)));
+  EXPECT(status(scaled, truth) == Status::Infeasible);
+  EXPECT(status(scaled, stretched) == Status::Infeasible);
+
+  NonlinearFactorGraph contradictory = ring.graph;
+  const Pose3 other(Rot3(), Point3(1.0, 0.0, 0.0));
+  contradictory.emplace_shared<FrobeniusPrior<Pose3>>(key, other.matrix(),
+                                                      model);
+  EXPECT(status(contradictory, truth) == Status::Infeasible);
+
+  Values invalid = truth;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  invalid.update(key, Matrix(Matrix::Constant(12, 1, nan)));
+  EXPECT(status(ring.graph, invalid) == Status::Infeasible);
+}
+
+// A noise-free ring that turns twice is feasible and, by symmetry, stationary.
+// It is not optimal, so it must fail. Moving poses must fail too.
+TEST(QcqpProblem, CertifyRejectsWorsePose3Rings) {
+  const Pose3Ring ring(5);
+  const QcqpProblem problem(ring.graph);
+  Values twoTurns;
+  twoTurns.insert(Symbol('x', 0), Pose3());
+  const Pose3 step(Rot3::Rz(0.8 * M_PI), Point3(2.0, 0.0, 0.0));
+  for (size_t i = 1; i < 5; ++i) {
+    const Pose3 previous = twoTurns.at<Pose3>(Symbol('x', i - 1));
+    twoTurns.insert(Symbol('x', i), previous.compose(step));
+  }
+  EXPECT(ring.graph.error(twoTurns) > 1.0);
+  const auto rejected =
+      problem.certify(Lift(twoTurns), AllowNonuniqueMultipliers());
+  EXPECT(rejected.status == Status::NotPositiveSemidefinite);
+  EXPECT_DOUBLES_EQUAL(0.0, rejected.primalResidual, 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, rejected.stationarityResidual, 1e-9);
+
+  const Values moved = Lift(ring.perturbed(0.05));
+  EXPECT(problem.certify(moved, AllowNonuniqueMultipliers()).status ==
+         Status::NotStationary);
+}
+
+// Only a constraint on the whole variable fixes it. The cost 0.5 (y^2 - z^2) is
+// unbounded if z can move, and has one feasible value if both are fixed.
+TEST(QcqpProblem, CertifySubstitutesWholeVariablesOnly) {
+  const Key key = Symbol('x', 0);
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(
+      key, Matrix(Vector2(1.0, -1.0).asDiagonal()), Vector::Zero(2), 0.0)));
+  Values candidate;
+  candidate.insert(key, Vector(Vector::Zero(2)));
+  const auto status = [&]() {
+    return problem.certify(candidate, AllowNonuniqueMultipliers()).status;
+  };
+  problem.addConstraint(LinearConstraint::Equal(
+      JacobianFactor(key, Matrix::Identity(1, 2), Vector::Zero(1))));
+  EXPECT(status() == Status::NotPositiveSemidefinite);
+  problem.addConstraint(LinearConstraint::Equal(
+      JacobianFactor(key, Matrix::Identity(2, 2), Vector::Zero(2))));
+  EXPECT(status() == Status::Certified);
+  EXPECT(problem.certify(candidate).status == Status::RankDeficient);
 }
 
 // A scaled pose violates its unit-length equations, and NaN satisfies nothing.

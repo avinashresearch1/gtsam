@@ -76,6 +76,14 @@ for Pose3, with the first pose fixed. Tighten the error tolerances of
 Levenberg-Marquardt first, say to 1e-9, because its defaults can stop before the
 gradient passes the stationarity check.
 
+To certify the constraints of `QcqpProblem(graph)` as they are, set
+`allowNonuniqueMultipliers` in `QcqpCertificateTolerances`. After the feasibility
+check, `certify` then substitutes every variable that a constraint $x = v$ fixes,
+such as a pose with a hard prior. All feasible points agree on these variables,
+so only the gradient and the Hessian on the others matter. If the remaining
+multipliers are not unique, `certify` tries those of least norm. Noisy Pose2, Rot3
+and Pose3 rings need such a prior. Without one they stay inconclusive.
+
 The rotation conversion has two tracks. Rot2 at `D=1` uses the exact minimal
 lift $[\cos\theta,\sin\theta]^\top$ and supports a sign-pinning hard prior.
 The identities $r_{01}=-r_{10}$ and $r_{11}=r_{00}$ are structural, so its SDP
