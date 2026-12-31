@@ -32,6 +32,7 @@
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/FrobeniusFactor.h>
 
+#include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -53,6 +54,8 @@ using namespace gtsam;
 //    conversion and best-effort recovery contracts.
 // 5. QcqpCertificateFixture certifies local solutions of ring problems, for
 //    which it states the D=1 Pose3 constraints with independent gradients.
+// 6. QcqpOrthogonalityFixture shows why multipliers from R R' = I alone do not
+//    certify a noisy ring in the library's own D=1 Pose3 lift.
 
 /* ************************************************************************* */
 namespace RowSpaceQpCostFixture {
@@ -2232,6 +2235,253 @@ TEST(QcqpProblem, CertifyRejectsUnsupportedProblems) {
 }
 
 }  // namespace QcqpCertificateFixture
+
+/* ************************************************************************* */
+// An experiment on the unmodified QcqpProblem(graph) of a Pose3 ring, in which
+// the first pose is a variable with a hard prior. Multipliers are recovered
+// from R R' = I and the prior alone, and those of c1 x c2 = c0 are zero. This
+// one vector then goes through the primal, stationarity and PSD checks of the
+// original problem. QcqpCertificateFixture is different: it substitutes the
+// first pose and keeps a cross product.
+//
+// The PSD check fails with noise. Write X_i = [R_i t_i], let E be the whitened
+// 3-by-4 residual of an edge, and let tr(S_i (R_i R_i' - I)) be the multiplier
+// term of pose i. Along the direction that changes every X_i by M X_i, for one
+// 3-by-3 matrix M, the Hessian of the Lagrangian has curvature
+//
+//   tr(M' M C) + tr(M M' S),  C = sum_edges E E',  S = 2 sum_i S_i.
+//
+// Its minimum over M of unit norm is the sum of the smallest eigenvalues of C
+// and S. Without a prior, stationarity gives S = -C, so this is negative unless
+// C is a multiple of the identity. A hard prior can absorb any gradient, which
+// leaves S_0 undetermined. The least-norm S_0 depends only on the gradient at
+// the first pose, but the S_0 that a PSD Hessian needs depends on every edge.
+namespace QcqpOrthogonalityFixture {
+
+using QcqpCertificateFixture::Lift;
+using QcqpCertificateFixture::Pose3Ring;
+using Status = QcqpCertificate::Status;
+
+// Whether an equality belongs to c1 x c2 = c0. Those are the only equations of
+// a rotation in the library's lift that have a linear term.
+bool IsCrossProduct(const NonlinearEqualityConstraint& constraint) {
+  const auto* quadratic =
+      dynamic_cast<const QuadraticEqualityConstraintFactor*>(&constraint);
+  return quadratic && quadratic->quadraticConstraint().hasLinearTerm();
+}
+
+// The same problem without the equations c1 x c2 = c0.
+QcqpProblem WithoutCrossProducts(const QcqpProblem& problem) {
+  NonlinearEqualityConstraints kept;
+  for (const auto& constraint : problem.eConstraints()) {
+    if (!IsCrossProduct(*constraint)) kept.push_back(constraint);
+  }
+  return QcqpProblem(problem.costs(), kept);
+}
+
+// Multipliers for every equality of the original problem. Those of c1 x c2 = c0
+// are zero, and certify's rank-revealing least-norm solve gives the others.
+std::vector<Vector> OrthogonalityMultipliers(const QcqpProblem& problem,
+                                             const Values& candidate) {
+  const auto recovered =
+      WithoutCrossProducts(problem).certify(candidate).multipliers;
+  std::vector<Vector> multipliers;
+  auto next = recovered.begin();
+  for (const auto& constraint : problem.eConstraints()) {
+    multipliers.push_back(IsCrossProduct(*constraint) ? Vector(Vector1::Zero())
+                                                      : *next++);
+  }
+  return multipliers;
+}
+
+double SmallestEigenvalue(const Matrix& symmetric) {
+  return Eigen::SelfAdjointEigenSolver<Matrix>(symmetric).eigenvalues()(0);
+}
+
+// The three checks of certify on the original problem for these multipliers, at
+// the default tolerances but in dense algebra, with 12 coordinates per pose.
+struct OriginalChecks {
+  Vector gradient;                // of the Lagrangian
+  Matrix hessian;                 // of the Lagrangian
+  Matrix3 multiplierSum = Z_3x3;  // S in the comment above
+  bool feasible, stationary, positiveSemidefinite;
+
+  OriginalChecks(const QcqpProblem& problem, const Values& candidate) {
+    const auto [Q, eta] = problem.costs().linearize(candidate)->hessian();
+    gradient = -eta;
+    hessian = Q;
+    const auto multipliers = OrthogonalityMultipliers(problem, candidate);
+    for (size_t m = 0; m < multipliers.size(); ++m) {
+      const auto& constraint = *problem.eConstraints()[m];
+      const size_t offset = 12 * symbolIndex(constraint.front());
+      std::vector<Matrix> J(1);
+      constraint.unwhitenedError(candidate, &J);
+      gradient.segment<12>(offset) += J[0].transpose() * multipliers[m];
+      if (const auto* quadratic =
+              dynamic_cast<const QuadraticEqualityConstraintFactor*>(
+                  &constraint)) {
+        const Matrix& A = quadratic->quadraticConstraint().A();
+        const Matrix curvature = multipliers[m](0) * (A + A.transpose());
+        hessian.block<12, 12>(offset, offset) += curvature;
+        multiplierSum += curvature.topLeftCorner<3, 3>();
+      }
+    }
+
+    const QcqpCertificateTolerances tolerances;
+    feasible = problem.certify(candidate).primalResidual <=
+               tolerances.primalFeasibility;
+    stationary = gradient.cwiseAbs().maxCoeff() <= tolerances.stationarity;
+    positiveSemidefinite =
+        SmallestEigenvalue(hessian) >= -tolerances.dualFeasibility;
+  }
+
+  // The Hessian without the rows and columns of the first pose.
+  Matrix hessianOfOtherPoses() const {
+    const DenseIndex size = hessian.rows() - 12;
+    return hessian.bottomRightCorner(size, size);
+  }
+};
+
+// C in the comment above. A hard prior that holds exactly adds nothing.
+Matrix3 ResidualSum(const NonlinearFactorGraph& graph, const Values& poses) {
+  Matrix3 C = Z_3x3;
+  for (const auto& factor : graph) {
+    const Vector error =
+        dynamic_cast<const NoiseModelFactor&>(*factor).whitenedError(poses);
+    const Matrix34 E = Eigen::Map<const Matrix4>(error.data()).topRows<3>();
+    C += E * E.transpose();
+  }
+  return C;
+}
+
+// Curvature of the Hessian along the common motion M X_i of the comment above,
+// for the M that minimizes it.
+struct CommonMotion {
+  double closedForm;  // smallest eigenvalue of C plus that of S
+  double measured;    // x' H x along the motion
+
+  CommonMotion(const OriginalChecks& checks, const Matrix3& C,
+               const Values& candidate) {
+    const Eigen::SelfAdjointEigenSolver<Matrix3> ofC(C);
+    const Eigen::SelfAdjointEigenSolver<Matrix3> ofS(checks.multiplierSum);
+    closedForm = ofC.eigenvalues()(0) + ofS.eigenvalues()(0);
+
+    const Matrix3 M =
+        ofS.eigenvectors().col(0) * ofC.eigenvectors().col(0).transpose();
+    Vector motion(checks.hessian.rows());
+    for (const auto& [key, x] : candidate.extract<Matrix>()) {
+      const Matrix34 moved = M * Eigen::Map<const Matrix34>(x.data());
+      motion.segment<12>(12 * symbolIndex(key)) =
+          Eigen::Map<const Vector>(moved.data(), 12);
+    }
+    measured = motion.dot(checks.hessian * motion);
+  }
+};
+
+// Without noise the multipliers are zero and pass all three checks. The library
+// itself still reports the dependent constraint gradients.
+TEST(QcqpProblem, OrthogonalityMultipliersPassWithoutNoise) {
+  const Pose3Ring ring(5);
+  const QcqpProblem lift(ring.graph);
+  const Values candidate = Lift(ring.optimize());
+
+  const OriginalChecks checks(lift, candidate);
+  EXPECT(checks.feasible);
+  EXPECT(checks.stationary);
+  EXPECT(checks.positiveSemidefinite);
+  EXPECT(lift.certify(candidate).status == Status::RankDeficient);
+}
+
+// With noise they fail the PSD check, although QcqpCertificateFixture certifies
+// the same solution and the Hessian of the other poses is positive definite.
+// The cause is the least-norm solve at the first pose, whose 18 equations have
+// rank 12.
+TEST(QcqpProblem, OrthogonalityMultipliersFailWithNoise) {
+  const Pose3Ring ring(7, 0.05);
+  const Values poses = ring.optimize(), candidate = Lift(poses);
+  CHECK(ring.problem.certify(candidate).certified());
+
+  const OriginalChecks checks(QcqpProblem(ring.graph), candidate);
+  EXPECT(checks.feasible);
+  EXPECT(checks.stationary);
+  EXPECT(!checks.positiveSemidefinite);
+  EXPECT(SmallestEigenvalue(checks.hessianOfOtherPoses()) > 1.0);
+
+  const Matrix3 C = ResidualSum(ring.graph, poses);
+  const CommonMotion motion(checks, C, candidate);
+  EXPECT_DOUBLES_EQUAL(motion.closedForm, motion.measured, 1e-6);
+  EXPECT(motion.measured < -0.1);
+}
+
+// Without the prior every pose has six independent equations, and the
+// multipliers are unique. They still fail the PSD check, because S = -C.
+TEST(QcqpProblem, OrthogonalityMultipliersFailWithoutPrior) {
+  const Pose3Ring ring(7, 0.05);
+  const NonlinearFactorGraph edges(ring.graph.begin() + 1, ring.graph.end());
+  const QcqpProblem lift(edges);
+  const Values poses = ring.optimize(), candidate = Lift(poses);
+  EXPECT(WithoutCrossProducts(lift).certify(candidate).status ==
+         Status::NotPositiveSemidefinite);
+
+  const OriginalChecks checks(lift, candidate);
+  EXPECT(checks.feasible);
+  EXPECT(checks.stationary);
+  EXPECT(!checks.positiveSemidefinite);
+
+  const Matrix3 C = ResidualSum(edges, poses);
+  EXPECT(assert_equal(Matrix3(-C), checks.multiplierSum, 1e-6));
+  const CommonMotion motion(checks, C, candidate);
+  EXPECT_DOUBLES_EQUAL(motion.closedForm, motion.measured, 1e-6);
+  EXPECT(motion.measured < -0.1);
+}
+
+// Each wrong candidate fails the check that should reject it.
+TEST(QcqpProblem, OrthogonalityMultipliersRejectWrongCandidates) {
+  const Pose3Ring ring(5);
+  const QcqpProblem lift(ring.graph);
+
+  // No multiplier acts on a translation, so moving one is not stationary.
+  Values moved = ring.perturbed(0.0);
+  const Pose3 pose = moved.at<Pose3>(Symbol('x', 2));
+  moved.update(Symbol('x', 2), pose * Pose3(Rot3(), Point3(0.0, 0.0, 0.1)));
+  const OriginalChecks notStationary(lift, Lift(moved));
+  EXPECT(notStationary.feasible);
+  EXPECT(!notStationary.stationary);
+
+  // Two turns around the ring instead of one are stationary but not optimal,
+  // since one turn has zero cost. The curvature of the other poses is negative
+  // too.
+  const Pose3 step(Rot3::Rz(4.0 * M_PI / 5.0), Point3(2.0, 0.0, 0.0));
+  Values extraTurn;
+  Pose3 current;
+  for (size_t i = 0; i < 5; ++i, current = current * step) {
+    extraTurn.insert(Symbol('x', i), current);
+  }
+  const OriginalChecks notOptimal(lift, Lift(extraTurn));
+  EXPECT(notOptimal.feasible);
+  EXPECT(notOptimal.stationary);
+  EXPECT(!notOptimal.positiveSemidefinite);
+  EXPECT(SmallestEigenvalue(notOptimal.hessianOfOtherPoses()) < -1.0);
+
+  // A mirrored ring has zero cost and satisfies R R' = I. Zero multipliers for
+  // c1 x c2 = c0 keep these equations in the primal check, which rejects it.
+  // Without the equations it would be certified.
+  const QcqpProblem edges(
+      NonlinearFactorGraph(ring.graph.begin() + 1, ring.graph.end()));
+  Values mirrored = Lift(ring.perturbed(0.0));
+  for (const auto& [key, x] : mirrored.extract<Matrix>()) {
+    Matrix34 mirroredPose = Eigen::Map<const Matrix34>(x.data());
+    mirroredPose.row(2) *= -1.0;
+    mirrored.update(key, Matrix(Eigen::Map<Vector>(mirroredPose.data(), 12)));
+  }
+  const OriginalChecks notRotation(edges, mirrored);
+  EXPECT(!notRotation.feasible);
+  EXPECT(notRotation.stationary);
+  EXPECT(notRotation.positiveSemidefinite);
+  EXPECT(WithoutCrossProducts(edges).certify(mirrored).certified());
+}
+
+}  // namespace QcqpOrthogonalityFixture
 
 /* ************************************************************************* */
 int main() {
