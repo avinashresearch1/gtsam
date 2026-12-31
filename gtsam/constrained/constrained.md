@@ -72,9 +72,25 @@ relaxation can then still give the answer. The constraint gradients must be
 independent. Those that `QcqpProblem(graph)` creates for Pose2, Rot3 and Pose3
 are not, and `certify` reports `RankDeficient` for them. The
 `QcqpCertificateFixture` in `tests/testQcqpProblem.cpp` states an independent set
-for Pose3, with the first pose fixed. Tighten the error tolerances of
+for Pose3, with the first pose fixed. To certify the constraints of
+`QcqpProblem(graph)` as they are, set `allowNonuniqueMultipliers` in
+`QcqpCertificateTolerances`, as described below. Tighten the error tolerances of
 Levenberg-Marquardt first, say to 1e-9, because its defaults can stop before the
 gradient passes the stationarity check.
+
+Dependent gradients leave many multipliers that make a candidate $\hat x$
+stationary. They give different Hessians, and one that passes is a proof. With
+`allowNonuniqueMultipliers`, `certify` tries one vector, chosen by a fixed rule.
+On each variable it takes the least-norm multipliers and adds $\tau\delta$, where
+$\delta$ keeps the gradient, $\sum_m \delta_m \nabla h_m(\hat x) = 0$, and gives the
+$P = \sum_m \delta_m \nabla^2 h_m$ closest to the identity. It adds nothing if this
+$P$ is not positive semidefinite. The added terms sum to the penalty
+$\frac{\tau}{2}(x-\hat x)^\top P(x-\hat x)$, which is zero for every feasible $x$ and
+can only help the Hessian test. The scale $\tau$ is the largest diagonal entry of
+$Q$. For a pose with a hard prior the penalty is
+$\frac{\tau}{2}\|R-\hat R\|_F^2$, for a free Pose2 it acts on reflections only, and a
+free Rot3 or Pose3 has none. Noisy Pose2, Rot3 and Pose3 rings therefore need a
+hard prior on one pose, and stay inconclusive without it.
 
 The rotation conversion has two tracks. Rot2 at `D=1` uses the exact minimal
 lift $[\cos\theta,\sin\theta]^\top$ and supports a sign-pinning hard prior.

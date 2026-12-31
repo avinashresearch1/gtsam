@@ -241,7 +241,7 @@ Values extractQcqpValues(const Values& qcqpValues) {
   return typedValues;
 }
 
-/// Tolerances of the checks in QcqpProblem::certify, all absolute except rank.
+/// Options of QcqpProblem::certify. All tolerances are absolute except rank.
 struct QcqpCertificateTolerances {
   /// Largest equality residual accepted as feasible.
   double primalFeasibility = 1e-5;
@@ -257,6 +257,10 @@ struct QcqpCertificateTolerances {
   /// it shows that f(x) >= f(candidate) - 0.5 epsilon ||x - candidate||^2 for
   /// every feasible x, given exact feasibility and stationarity.
   double dualFeasibility = 1e-6;
+  /// Accept multipliers that are not unique, instead of reporting RankDeficient
+  /// if constraint gradients are dependent. One vector that passes every check
+  /// is a proof. This tries only one, so a failure stays inconclusive.
+  bool allowNonuniqueMultipliers = false;
 };
 
 /// Result of QcqpProblem::certify.
@@ -273,8 +277,8 @@ struct QcqpCertificate {
 
   Status status = Status::Infeasible;
   /// Multipliers of the whitened equality residuals h / sigma, in the order of
-  /// eConstraints(), as in AugmentedLagrangianState::lambdaEq. Dependent
-  /// constraint gradients admit others, and these have the least norm.
+  /// eConstraints(), as in AugmentedLagrangianState::lambdaEq. The other checks
+  /// use exactly these, also if dependent constraint gradients admit others.
   std::vector<Vector> multipliers;
   /// Largest absolute equality residual h, without whitening.
   double primalResidual = 0.0;
@@ -363,10 +367,16 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
    * The multipliers are unique only if the constraint gradients at the
    * candidate are independent, and the result is RankDeficient otherwise. The
    * constraints that QcqpProblem(graph) creates for Pose2, Rot3 and Pose3 are
-   * dependent. To certify these types, state an equivalent independent set.
+   * dependent. To certify these types, state an equivalent independent set, or
+   * set allowNonuniqueMultipliers. That option tries the least-norm multipliers
+   * plus, on the variables where dependent constraints allow it, multipliers
+   * whose terms sum to a penalty 0.5 tau (x - candidate)' P (x - candidate)
+   * with P positive semidefinite. This is zero for every feasible x. The scale
+   * tau is the largest diagonal entry of Q. The same multipliers must pass
+   * every check.
    *
    * @param candidate Vector or one-column Matrix value for every variable.
-   * @param tolerances One tolerance per check.
+   * @param tolerances One tolerance per check, and the option above.
    * @throws std::invalid_argument if the problem has inequality constraints,
    * equality constraints that are not quadratic or linear or that involve
    * several variables, matrix variables, or costs other than QpCost.

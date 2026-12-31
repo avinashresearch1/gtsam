@@ -201,12 +201,17 @@ QcqpCertificate QcqpProblem::certify(
       maxAbs(eqConstraints_.violationVector(candidate, false));
 
   // Cost gradient Q x - g, including variables that only constraints involve.
-  VectorValues gradient = costs_.linearize(candidate)->gradientAtZero();
+  const auto costs = costs_.linearize(candidate);
+  VectorValues gradient = costs->gradientAtZero();
   for (Key key : eqConstraints_.keys()) {
     gradient.tryInsert(key, Vector::Zero(candidate.at(key).dim()));
   }
+  // Among nonunique multipliers, prefer those that add a penalty as stiff as Q.
+  const double penalty = tolerances.allowNonuniqueMultipliers
+                             ? maxAbs(costs->hessianDiagonal().vector())
+                             : 0.0;
   auto solution = internal::leastSquaresMultipliers(
-      eqConstraints_, candidate, std::move(gradient), tolerances.rank);
+      eqConstraints_, candidate, std::move(gradient), tolerances.rank, penalty);
   result.multipliers = std::move(solution.lambda);
   result.stationarityResidual = maxAbs(solution.residual.vector());
 
@@ -217,7 +222,7 @@ QcqpCertificate QcqpProblem::certify(
   using Status = QcqpCertificate::Status;
   if (!(result.primalResidual <= tolerances.primalFeasibility)) {
     result.status = Status::Infeasible;
-  } else if (!solution.independent) {
+  } else if (!solution.independent && !tolerances.allowNonuniqueMultipliers) {
     result.status = Status::RankDeficient;
   } else if (!(result.stationarityResidual <= tolerances.stationarity)) {
     result.status = Status::NotStationary;

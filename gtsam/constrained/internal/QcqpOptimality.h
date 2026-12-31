@@ -66,17 +66,27 @@ struct LeastSquaresMultipliers {
  * The problem separates into one small rank-revealing QR per variable. If the
  * constraint gradients are dependent, this returns the least-norm solution.
  *
+ * All solutions leave the same residual, but they give the Lagrangian different
+ * Hessians. If the penalty is positive, this adds to the least-norm solution of
+ * each variable the multipliers whose terms sum to
+ * 0.5 penalty (x - values)' P (x - values), for the P closest to the identity
+ * that the dependent constraints offer. It adds nothing if that P is not
+ * positive semidefinite. The sum is zero wherever the constraints hold. At a
+ * pose with a hard prior, P is the identity on the entries of the rotation.
+ *
  * @param constraints Equality constraints on one variable each.
  * @param values Point at which to evaluate the constraint gradients.
  * @param costGradient Cost gradient at that point, with an entry for every
  * constrained variable. Matrix variables are vectorized by column.
  * @param rankTolerance QR pivots at most this fraction of the largest one count
  * as zero.
+ * @param penalty Weight of the added terms. If it is positive, every variable
+ * must be a vector and every constraint quadratic or linear.
  * @throws std::invalid_argument if a constraint involves several variables.
  */
 LeastSquaresMultipliers leastSquaresMultipliers(
     const NonlinearEqualityConstraints& constraints, const Values& values,
-    VectorValues costGradient, double rankTolerance);
+    VectorValues costGradient, double rankTolerance, double penalty = 0.0);
 
 /**
  * Test a symmetric matrix by sparse Cholesky of S + tolerance * I. Success
