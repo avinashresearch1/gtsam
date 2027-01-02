@@ -249,6 +249,8 @@ struct QcqpCertificate {
   Vector multipliers;
   /// Largest absolute entry of the gradient that lambda does not cancel.
   double stationarityResidual = 0.0;
+  /// Whether the Cholesky factorization of S + epsilon I succeeded.
+  bool positiveSemidefinite = false;
 };
 
 /**
@@ -315,17 +317,20 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
    * Check whether a candidate x, such as a local solution, is a global minimum.
    *
    * With costs 0.5 x' Q x - g' x + c and constraints x' A_m x + 2 a_m' x = b_m,
-   * this measures how much x violates the constraints. It then finds the
-   * multipliers lambda that best solve
+   * a feasible x is a global minimum if some multipliers lambda satisfy
    *
    *     (Q x - g) + sum_m lambda_m ((A_m + A_m') x + 2 a_m) = 0
+   *     S = Q + sum_m lambda_m (A_m + A_m') is positive semidefinite
    *
-   * with one small least-squares system per variable, and measures what is
-   * left. This cannot tell a minimum from a maximum yet.
+   * This solves the first line for lambda, with one small least-squares system
+   * per variable. It then tests S by a sparse Cholesky factorization of
+   * S + epsilon I. See "Safe and Smooth: Certified Continuous-Time Range-Only
+   * Localization," Eqs. 10-12, https://arxiv.org/abs/2209.04266.
    *
    * @param candidate Vector or one-column Matrix value for every variable.
    * @throws std::invalid_argument if the problem has inequality constraints,
-   * constraints that are not quadratic, or matrix variables.
+   * constraints that are not quadratic, costs other than QpCost, or matrix
+   * variables.
    */
   QcqpCertificate certify(const Values& candidate) const;
 

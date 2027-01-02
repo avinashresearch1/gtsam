@@ -2085,6 +2085,64 @@ TEST(QcqpProblem, CertifyRejectsLinearConstraintsAndMatrices) {
   CHECK_EXCEPTION(flattened.certify(matrix), std::invalid_argument);
 }
 
+// S = I + 2 lambda I is 2 I at the closest point, where lambda is 0.5, and -2 I
+// at the farthest point, where it is -1.5.
+TEST(QcqpProblem, CertifyTestsCertificateMatrix) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  EXPECT(problem.certify(Point(1.0, 0.0)).positiveSemidefinite);
+  EXPECT(!problem.certify(Point(-1.0, 0.0)).positiveSemidefinite);
+}
+
+// A ring of five rotations has zero cost if every step turns by 72 degrees.
+// With steps of 144 degrees it also closes and is stationary, but it is not
+// optimal. Here the costs couple different variables.
+TEST(QcqpProblem, CertifyTestsRing) {
+  const double step = 0.4 * M_PI;
+  const QcqpProblem problem(QcqpRingFixture::RingGraph(5, step));
+  const auto optimum =
+      problem.certify(QcqpRingFixture::RingQcqpValues(5, step, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.0, optimum.stationarityResidual, 1e-9);
+  EXPECT(optimum.positiveSemidefinite);
+  const auto extraTurn =
+      problem.certify(QcqpRingFixture::RingQcqpValues(5, step, step));
+  EXPECT_DOUBLES_EQUAL(0.0, extraTurn.primalResidual, 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, extraTurn.stationarityResidual, 1e-9);
+  EXPECT(!extraTurn.positiveSemidefinite);
+}
+
+// Find the rotation R closest to 2 I, which is I. A half turn is stationary
+// too. A solver returns R with small errors, which make the nine redundant
+// constraints on R look independent. That must not change the result.
+TEST(QcqpProblem, CertifyTestsRotation) {
+  const Vector target = 2.0 * qcqpValue(Rot3());
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_9x9, target, target.dot(target))));
+  for (const auto& [A, a, b] : traits<Rot3>::QcqpConstraints<1>()) {
+    problem.addConstraint(QuadraticConstraint::Equal(x, A, a, b));
+  }
+  const auto certify = [&](const Rot3& R) {
+    const Rot3 nearby = R * Rot3::RzRyRx(1e-6, 2e-6, -1e-6);
+    const Vector roundoff = Vector::LinSpaced(9, -1e-9, 1e-9);
+    Values candidate;
+    candidate.insert(x, Vector(qcqpValue(nearby) + roundoff));
+    return problem.certify(candidate);
+  };
+  const auto closest = certify(Rot3());
+  EXPECT_DOUBLES_EQUAL(0.0, closest.stationarityResidual, 1e-5);
+  EXPECT(closest.positiveSemidefinite);
+  const auto halfTurn = certify(Rot3::Rz(M_PI));
+  EXPECT_DOUBLES_EQUAL(0.0, halfTurn.stationarityResidual, 1e-5);
+  EXPECT(!halfTurn.positiveSemidefinite);
+}
+
+// Only costs with an explicit Q are supported.
+TEST(QcqpProblem, CertifyRejectsOtherCosts) {
+  NonlinearFactorGraph prior;
+  prior.addPrior(x, Vector(Vector2(1.0, 0.0)), noiseModel::Unit::Create(2));
+  const QcqpProblem problem(prior, ClosestPointOnCircle().eConstraints());
+  CHECK_EXCEPTION(problem.certify(Point(1.0, 0.0)), std::invalid_argument);
+}
+
 }  // namespace QcqpCertificateFixture
 
 /* ************************************************************************* */

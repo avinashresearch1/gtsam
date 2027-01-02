@@ -20,7 +20,9 @@
 #include <gtsam/linear/GaussianFactorGraph.h>
 
 #include <Eigen/QR>
+#include <Eigen/SparseCholesky>
 #include <limits>
+#include <map>
 
 namespace gtsam {
 namespace {
@@ -71,6 +73,66 @@ Vector leastSquaresMultipliers(const NonlinearEqualityConstraints& constraints,
     }
   }
   return multipliers;
+}
+
+/* ************************************************************************* */
+// Build S = Q + sum_m lambda_m (A_m + A_m'), with one block per entry of x.
+Eigen::SparseMatrix<double> buildCertificateMatrix(const QcqpProblem& problem,
+                                                   const VectorValues& x,
+                                                   const Vector& multipliers) {
+  std::map<Key, size_t> offsets;
+  size_t dim = 0;
+  for (const auto& [key, value] : x) {
+    offsets[key] = dim;
+    dim += value.size();
+  }
+
+  // Blocks that are added at the same place are summed.
+  std::vector<Eigen::Triplet<double>> entries;
+  const auto addBlock = [&](Key row, Key column, const Matrix& block) {
+    for (DenseIndex i = 0; i < block.rows(); ++i) {
+      for (DenseIndex j = 0; j < block.cols(); ++j) {
+        if (block(i, j) == 0.0) continue;
+        entries.emplace_back(offsets[row] + i, offsets[column] + j,
+                             block(i, j));
+      }
+    }
+  };
+
+  for (const auto& factor : problem.costs()) {
+    const auto* cost = dynamic_cast<const QpCost*>(factor.get());
+    if (!cost) {
+      throw std::invalid_argument(
+          "QcqpProblem::certify: every cost must be a QpCost.");
+    }
+    const KeyVector& keys = cost->keys();
+    const SymmetricBlockMatrix& Q = cost->hessianFactor().info();
+    for (size_t i = 0; i < keys.size(); ++i) {
+      for (size_t j = 0; j < keys.size(); ++j) {
+        addBlock(keys[i], keys[j], Q.block(i, j));
+      }
+    }
+  }
+  for (size_t m = 0; m < problem.eConstraints().size(); ++m) {
+    const auto& c = quadraticConstraint(*problem.eConstraints()[m]);
+    addBlock(c.key(), c.key(), multipliers(m) * (c.A() + c.A().transpose()));
+  }
+
+  Eigen::SparseMatrix<double> S(dim, dim);
+  S.setFromTriplets(entries.begin(), entries.end());
+  return S;
+}
+
+/* ************************************************************************* */
+// Test S by a Cholesky factorization of S + epsilon I, which fails if S has an
+// eigenvalue below -epsilon.
+bool isPositiveSemidefinite(const Eigen::SparseMatrix<double>& S,
+                            double epsilon) {
+  // Cholesky does not report NaN as a failure.
+  if (!S.coeffs().allFinite()) return false;
+  Eigen::SimplicialLLT<Eigen::SparseMatrix<double>> cholesky;
+  cholesky.setShift(epsilon);
+  return cholesky.compute(S).info() == Eigen::Success;
 }
 
 }  // namespace
@@ -184,6 +246,11 @@ QcqpCertificate QcqpProblem::certify(const Values& candidate) const {
   gradient.update(costs_.linearize(candidate)->gradientAtZero());
   result.multipliers = leastSquaresMultipliers(eqConstraints_, x, &gradient);
   result.stationarityResidual = maxAbs(gradient.vector());
+
+  // 3. Curvature: S = Q + sum_m lambda_m (A_m + A_m') has no negative
+  // eigenvalue.
+  const auto S = buildCertificateMatrix(*this, x, result.multipliers);
+  result.positiveSemidefinite = isPositiveSemidefinite(S, 1e-6);
   return result;
 }
 
