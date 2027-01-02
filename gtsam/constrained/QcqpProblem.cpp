@@ -17,7 +17,19 @@
 
 #include <gtsam/constrained/QcqpProblem.h>
 
+#include <limits>
+
 namespace gtsam {
+namespace {
+
+/* ************************************************************************* */
+// Largest absolute entry. It is infinite if an entry is NaN, to fail any check.
+double maxAbs(const Vector& v) {
+  return v.allFinite() ? v.lpNorm<Eigen::Infinity>()
+                       : std::numeric_limits<double>::infinity();
+}
+
+}  // namespace
 
 /* ************************************************************************* */
 QcqpProblem::QcqpProblem(const NonlinearFactorGraph& graph,
@@ -98,6 +110,20 @@ void QcqpProblem::addConstraint(const QuadraticConstraint& constraint) {
   } else {
     ineqConstraints_.push_back(constraint.createInequalityFactor());
   }
+}
+
+/* ************************************************************************* */
+QcqpCertificate QcqpProblem::certify(const Values& candidate) const {
+  if (!ineqConstraints_.empty()) {
+    throw std::invalid_argument(
+        "QcqpProblem::certify: inequality constraints are not supported.");
+  }
+  QcqpCertificate result;
+
+  // 1. Feasibility: x' A_m x + 2 a_m' x = b_m.
+  result.primalResidual =
+      maxAbs(eqConstraints_.violationVector(candidate, false));
+  return result;
 }
 
 }  // namespace gtsam

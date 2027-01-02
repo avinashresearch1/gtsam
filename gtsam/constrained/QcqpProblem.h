@@ -241,6 +241,12 @@ Values extractQcqpValues(const Values& qcqpValues) {
   return typedValues;
 }
 
+/// Result of QcqpProblem::certify, which explains the symbols.
+struct QcqpCertificate {
+  /// Largest absolute value of x' A_m x + 2 a_m' x - b_m.
+  double primalResidual = 0.0;
+};
+
 /**
  * Thin constrained optimization problem for QCQPs over Vector or Matrix values.
  */
@@ -300,6 +306,16 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
 
   /** Add a quadratic constraint. */
   void addConstraint(const QuadraticConstraint& constraint);
+
+  /**
+   * Check whether a candidate x, such as a local solution, is a global minimum.
+   * So far this only measures how much x violates the constraints
+   * x' A_m x + 2 a_m' x = b_m.
+   *
+   * @param candidate Value for every variable.
+   * @throws std::invalid_argument if the problem has inequality constraints.
+   */
+  QcqpCertificate certify(const Values& candidate) const;
 
  private:
   /// Only an unmodified, opted-in matrix lowering supports larger ranks.

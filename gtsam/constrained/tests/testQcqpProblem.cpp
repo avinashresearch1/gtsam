@@ -49,6 +49,8 @@ using namespace gtsam;
 //    D>=N Stiefel track, right-O(D) gauge, and supported factor boundary.
 // 4. QcqpConstraintInsertionFixture and QcqpExtractionFixture document the
 //    conversion and best-effort recovery contracts.
+// 5. QcqpCertificateFixture checks certify() on a problem small enough to solve
+//    by hand.
 
 /* ************************************************************************* */
 namespace RowSpaceQpCostFixture {
@@ -1967,6 +1969,52 @@ TEST(QcqpProblem, FromQcqpValueRequiresExactDimensions) {
 }
 
 }  // namespace QcqpExtractionFixture
+
+/* ************************************************************************* */
+// Find the point x of the unit circle that is closest to (2, 0): minimize
+// 0.5 |x - (2, 0)|^2 subject to x' x = 1. The solution is (1, 0). The farthest
+// point (-1, 0) is a wrong candidate that certify must tell apart.
+namespace QcqpCertificateFixture {
+
+const Key x = Symbol('x', 0), y = Symbol('y', 0);
+
+QcqpProblem ClosestPointOnCircle() {
+  const Vector2 target(2.0, 0.0);
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_2x2, target, target.dot(target))));
+  problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0));
+  return problem;
+}
+
+Values Point(double first, double second) {
+  Values values;
+  values.insert(x, Vector(Vector2(first, second)));
+  return values;
+}
+
+// (1, 0) is on the circle, and (1.1, 0) violates x' x = 1 by 1.1^2 - 1. Sigma
+// does not change that.
+TEST(QcqpProblem, CertifyMeasuresFeasibility) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const auto onCircle = problem.certify(Point(1.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.0, onCircle.primalResidual, 1e-9);
+  const auto offCircle = problem.certify(Point(1.1, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.21, offCircle.primalResidual, 1e-9);
+
+  QcqpProblem scaled;
+  scaled.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0, 2.0));
+  const auto withSigma = scaled.certify(Point(1.1, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.21, withSigma.primalResidual, 1e-9);
+}
+
+// Inequality constraints are not supported.
+TEST(QcqpProblem, CertifyRejectsInequalities) {
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addConstraint(QuadraticConstraint::LessEqual(x, I_2x2, 4.0));
+  CHECK_EXCEPTION(problem.certify(Point(1.0, 0.0)), std::invalid_argument);
+}
+
+}  // namespace QcqpCertificateFixture
 
 /* ************************************************************************* */
 int main() {
