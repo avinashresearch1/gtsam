@@ -2072,6 +2072,46 @@ TEST(QcqpProblem, CertifyOrdersMultipliersByConstraint) {
   EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
 }
 
+// Add 0.5 (y - x_1 - 1)^2, which couples x to a scalar y and has a linear term.
+// It vanishes at x = (1, 0), y = 2, so lambda is still 0.5. At y = 5 its
+// gradient is 3 in y and (-3, 0) in x. Lambda cancels the (-4, 0) in x, and the
+// 3 is left. The cost lists y before x, which must not matter.
+TEST(QcqpProblem, CertifyHandlesCoupledCosts) {
+  const Matrix12 minusFirst(-1.0, 0.0);
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addCost(
+      QpCost(JacobianFactor(y, I_1x1, x, minusFirst, Vector1(1.0))));
+  const auto certify = [&](const Values& point, double valueOfY) {
+    Values candidate = point;
+    candidate.insert(y, Vector(Vector1(valueOfY)));
+    return problem.certify(candidate);
+  };
+  const auto solution = certify(Point(1.0, 0.0), 2.0);
+  EXPECT_DOUBLES_EQUAL(0.5, solution.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, solution.stationarityResidual, 1e-9);
+  EXPECT(solution.certified);
+  const auto wrongY = certify(Point(1.0, 0.0), 5.0);
+  EXPECT_DOUBLES_EQUAL(2.0, wrongY.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(3.0, wrongY.stationarityResidual, 1e-9);
+  const auto farthest = certify(Point(-1.0, 0.0), 0.0);
+  EXPECT_DOUBLES_EQUAL(0.0, farthest.stationarityResidual, 1e-9);
+  EXPECT(!farthest.positiveSemidefinite);
+}
+
+// The size and type of a variable are checked even if only a cost uses it.
+TEST(QcqpProblem, CertifyChecksVariables) {
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addCost(QpCost(HessianFactor(y, I_2x2, Vector::Zero(2), 0.0)));
+  Values rightSize = Point(1.0, 0.0), wrongSize = rightSize,
+         wrongType = rightSize;
+  rightSize.insert(y, Vector(Vector2(0.0, 0.0)));
+  EXPECT(problem.certify(rightSize).certified);
+  wrongSize.insert(y, Vector(Vector1(0.0)));
+  CHECK_EXCEPTION(problem.certify(wrongSize), std::invalid_argument);
+  wrongType.insert(y, Vector2(0.0, 0.0));
+  CHECK_EXCEPTION(problem.certify(wrongType), std::invalid_argument);
+}
+
 // Linear constraints and matrix variables are not supported, even if the cost
 // on the matrix has as many coordinates.
 TEST(QcqpProblem, CertifyRejectsLinearConstraintsAndMatrices) {
