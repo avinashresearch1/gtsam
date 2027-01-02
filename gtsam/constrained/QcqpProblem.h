@@ -245,6 +245,10 @@ Values extractQcqpValues(const Values& qcqpValues) {
 struct QcqpCertificate {
   /// Largest absolute value of x' A_m x + 2 a_m' x - b_m.
   double primalResidual = 0.0;
+  /// Multiplier lambda_m of every constraint, in the order of eConstraints().
+  Vector multipliers;
+  /// Largest absolute entry of the gradient that lambda does not cancel.
+  double stationarityResidual = 0.0;
 };
 
 /**
@@ -309,11 +313,19 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
 
   /**
    * Check whether a candidate x, such as a local solution, is a global minimum.
-   * So far this only measures how much x violates the constraints
-   * x' A_m x + 2 a_m' x = b_m.
    *
-   * @param candidate Value for every variable.
-   * @throws std::invalid_argument if the problem has inequality constraints.
+   * With costs 0.5 x' Q x - g' x + c and constraints x' A_m x + 2 a_m' x = b_m,
+   * this measures how much x violates the constraints. It then finds the
+   * multipliers lambda that best solve
+   *
+   *     (Q x - g) + sum_m lambda_m ((A_m + A_m') x + 2 a_m) = 0
+   *
+   * with one small least-squares system per variable, and measures what is
+   * left. This cannot tell a minimum from a maximum yet.
+   *
+   * @param candidate Vector or one-column Matrix value for every variable.
+   * @throws std::invalid_argument if the problem has inequality constraints,
+   * constraints that are not quadratic, or matrix variables.
    */
   QcqpCertificate certify(const Values& candidate) const;
 

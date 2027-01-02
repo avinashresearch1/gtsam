@@ -2014,6 +2014,77 @@ TEST(QcqpProblem, CertifyRejectsInequalities) {
   CHECK_EXCEPTION(problem.certify(Point(1.0, 0.0)), std::invalid_argument);
 }
 
+// The gradients of the cost and the constraint are x - (2, 0) and 2 x. They are
+// (-1, 0) and (2, 0) at the closest point, and (-3, 0) and (-2, 0) at the
+// farthest, so lambda is 0.5 and -1.5 and nothing is left. At (0, 1) they are
+// (-2, 1) and (0, 2), so lambda is -0.5 and (-2, 0) is left.
+TEST(QcqpProblem, CertifyFindsMultipliers) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const auto closest = problem.certify(Point(1.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.5, closest.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, closest.stationarityResidual, 1e-9);
+  const auto farthest = problem.certify(Point(-1.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(-1.5, farthest.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, farthest.stationarityResidual, 1e-9);
+  const auto side = problem.certify(Point(0.0, 1.0));
+  EXPECT_DOUBLES_EQUAL(-0.5, side.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(2.0, side.stationarityResidual, 1e-9);
+}
+
+// The circle around (1, 0) is x' A x + 2 a' x = 0 with a = (-1, 0), for any A
+// with symmetric part I. Its closest point to (3, 0) is (2, 0), where the
+// gradients are (-1, 0) and (2, 0) again.
+TEST(QcqpProblem, CertifyUsesWholeConstraint) {
+  const Matrix2 A = (Matrix2() << 1.0, 1.0, -1.0, 1.0).finished();
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_2x2, Vector2(3.0, 0.0), 9.0)));
+  problem.addConstraint(
+      QuadraticConstraint::Equal(x, A, Vector2(-1.0, 0.0), 0.0));
+  const auto result = problem.certify(Point(2.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.0, result.primalResidual, 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.5, result.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
+}
+
+// Stating the circle twice leaves a choice of multipliers with sum 0.5. The
+// shortest one splits it evenly, whatever the sigmas are.
+TEST(QcqpProblem, CertifyAllowsRedundantConstraints) {
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0, 2.0));
+  const auto result = problem.certify(Point(1.0, 0.0));
+  EXPECT(assert_equal(Vector(Vector2(0.25, 0.25)), result.multipliers, 1e-9));
+  EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
+}
+
+// Multipliers are in the order of the constraints, not of the variables. Here y
+// has no costs, so its multiplier is zero.
+TEST(QcqpProblem, CertifyOrdersMultipliersByConstraint) {
+  QcqpProblem problem(ClosestPointOnCircle().costs(),
+                      NonlinearEqualityConstraints());
+  problem.addConstraint(QuadraticConstraint::Equal(y, I_1x1, 1.0));
+  problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0));
+  Values candidate = Point(1.0, 0.0);
+  candidate.insert(y, Matrix(I_1x1));
+  const auto result = problem.certify(candidate);
+  EXPECT(assert_equal(Vector(Vector2(0.0, 0.5)), result.multipliers, 1e-9));
+  EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
+}
+
+// Linear constraints and matrix variables are not supported, even if the cost
+// on the matrix has as many coordinates.
+TEST(QcqpProblem, CertifyRejectsLinearConstraintsAndMatrices) {
+  QcqpProblem linear = ClosestPointOnCircle();
+  linear.addConstraint(
+      LinearConstraint::Equal(JacobianFactor(x, I_2x2, Vector2(1.0, 0.0))));
+  CHECK_EXCEPTION(linear.certify(Point(1.0, 0.0)), std::invalid_argument);
+
+  QcqpProblem flattened;
+  flattened.addCost(QpCost(HessianFactor(x, I_4x4, Vector::Zero(4), 0.0)));
+  Values matrix;
+  matrix.insert(x, Matrix(Z_2x2));
+  CHECK_EXCEPTION(flattened.certify(matrix), std::invalid_argument);
+}
+
 }  // namespace QcqpCertificateFixture
 
 /* ************************************************************************* */
