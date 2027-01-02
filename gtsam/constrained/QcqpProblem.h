@@ -241,7 +241,7 @@ Values extractQcqpValues(const Values& qcqpValues) {
   return typedValues;
 }
 
-/// Tolerances of the checks in QcqpProblem::certify, all absolute.
+/// Tolerances of QcqpProblem::certify, all absolute except rank.
 struct QcqpCertificateTolerances {
   /// Largest constraint violation that counts as feasible.
   double primalFeasibility = 1e-5;
@@ -250,6 +250,10 @@ struct QcqpCertificateTolerances {
   double stationarity = 1e-4;
   /// Shift epsilon in the test of S. Eigenvalues down to -epsilon pass.
   double dualFeasibility = 1e-6;
+  /// Constraints on a variable count as redundant if a QR pivot of their
+  /// gradients is below this fraction of the largest. Lower it for constraints
+  /// of very different scales, and raise it for an inaccurate candidate.
+  double rank = 1e-4;
 };
 
 /// Result of QcqpProblem::certify, which explains the symbols.

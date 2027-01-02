@@ -125,7 +125,7 @@ std::pair<SparseMatrix, Vector> buildCostMatrix(
 // lambda and costGradient + K lambda, the gradient of the Lagrangian in x.
 std::pair<Vector, Vector> leastSquaresMultipliers(
     const NonlinearEqualityConstraints& constraints, const Segments& segments,
-    const Vector& x, const Vector& costGradient) {
+    const Vector& x, const Vector& costGradient, double rankTolerance) {
   Vector multipliers(constraints.size());
   Vector lagrangianGradient = costGradient;
   for (const auto& [key, indices] : VariableIndex(constraints)) {
@@ -138,9 +138,9 @@ std::pair<Vector, Vector> leastSquaresMultipliers(
     }
 
     // Redundant constraints give dependent columns, up to errors in x. Ignore
-    // pivots below 1e-4 of the largest, and take the shortest solution.
+    // relatively small pivots, and take the shortest solution.
     Eigen::CompleteOrthogonalDecomposition<Matrix> solver;
-    solver.setThreshold(1e-4);
+    solver.setThreshold(rankTolerance);
     solver.compute(K);
     const Vector lambda = solver.solve(-costGradient.segment(offset, size));
     lagrangianGradient.segment(offset, size) += K * lambda;
@@ -280,8 +280,8 @@ QcqpCertificate QcqpProblem::certify(
   const auto [x, segments] = stackVariables(candidate);
   const auto [Q, g] = buildCostMatrix(costs_, segments, x.size());
   const Vector costGradient = Q * x - g;
-  const auto [lambda, lagrangianGradient] =
-      leastSquaresMultipliers(eqConstraints_, segments, x, costGradient);
+  const auto [lambda, lagrangianGradient] = leastSquaresMultipliers(
+      eqConstraints_, segments, x, costGradient, tolerances.rank);
   result.multipliers = lambda;
   result.stationarityResidual = maxAbs(lagrangianGradient);
 

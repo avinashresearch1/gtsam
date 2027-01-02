@@ -2220,6 +2220,28 @@ TEST(QcqpProblem, CertifyUsesTolerances) {
   EXPECT(certified(Point(-1.0, 0.0), 1e-5, 1e-4, 2.1));
 }
 
+// Minimize 0.5 |x - (2, 2)|^2 subject to x_1^2 = 1 and d x_2^2 = d. At the
+// solution (1, 1) the gradients are (-1, -1) for the cost, and (2, 0) and
+// (0, 2 d) for the constraints. For d = 1e-5 the default tolerance ignores the
+// last one, which leaves a 1. A smaller tolerance finds both multipliers.
+TEST(QcqpProblem, CertifyUsesRankTolerance) {
+  const double d = 1e-5;
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_2x2, Vector2(2.0, 2.0), 8.0)));
+  problem.addConstraint(QuadraticConstraint::Equal(
+      x, Vector2(1.0, 0.0).asDiagonal().toDenseMatrix(), 1.0));
+  problem.addConstraint(QuadraticConstraint::Equal(
+      x, Vector2(0.0, d).asDiagonal().toDenseMatrix(), d));
+  const auto ignored = problem.certify(Point(1.0, 1.0));
+  EXPECT_DOUBLES_EQUAL(1.0, ignored.stationarityResidual, 1e-9);
+  EXPECT(!ignored.certified);
+  QcqpCertificateTolerances tolerances;
+  tolerances.rank = 1e-6;
+  const auto found = problem.certify(Point(1.0, 1.0), tolerances);
+  EXPECT(assert_equal(Vector(Vector2(0.5, 0.5 / d)), found.multipliers, 1e-6));
+  EXPECT(found.certified);
+}
+
 // Without constraints, the minimum of the cost is certified. A candidate with a
 // NaN is never certified, even where only a cost sees it.
 TEST(QcqpProblem, CertifyRejectsNan) {
