@@ -241,6 +241,35 @@ Values extractQcqpValues(const Values& qcqpValues) {
   return typedValues;
 }
 
+/// Tolerances of QcqpProblem::certify, all absolute except rank.
+struct QcqpCertificateTolerances {
+  /// Largest constraint violation that counts as feasible.
+  double primalFeasibility = 1e-5;
+  /// Largest gradient entry that counts as zero. Levenberg-Marquardt may need
+  /// tighter error tolerances than its defaults, such as 1e-9, to reach it.
+  double stationarity = 1e-4;
+  /// Shift epsilon in the test of S. Eigenvalues down to -epsilon pass.
+  double dualFeasibility = 1e-6;
+  /// Constraints on a variable count as redundant if a QR pivot of their
+  /// gradients is below this fraction of the largest. Lower it for constraints
+  /// of very different scales, and raise it for an inaccurate candidate.
+  double rank = 1e-4;
+};
+
+/// Result of QcqpProblem::certify, which explains the symbols.
+struct QcqpCertificate {
+  /// Largest absolute value of x' A_m x + 2 a_m' x - b_m.
+  double primalResidual = 0.0;
+  /// Multiplier lambda_m of every constraint, in the order of eConstraints().
+  Vector multipliers;
+  /// Largest absolute entry of the gradient that lambda does not cancel.
+  double stationarityResidual = 0.0;
+  /// Whether the Cholesky factorization of S + epsilon I succeeded.
+  bool positiveSemidefinite = false;
+  /// Whether all checks passed. This is a numerical result, not a proof.
+  bool certified = false;
+};
+
 /**
  * Thin constrained optimization problem for QCQPs over Vector or Matrix values.
  */
@@ -300,6 +329,34 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
 
   /** Add a quadratic constraint. */
   void addConstraint(const QuadraticConstraint& constraint);
+
+  /**
+   * Check whether a candidate x, such as a local solution, is a global minimum.
+   *
+   * With costs 0.5 x' Q x - g' x + c and constraints x' A_m x + 2 a_m' x = b_m,
+   * a feasible x is a global minimum if some multipliers lambda satisfy
+   *
+   *     (Q x - g) + sum_m lambda_m ((A_m + A_m') x + 2 a_m) = 0
+   *     S = Q + sum_m lambda_m (A_m + A_m') is positive semidefinite
+   *
+   * This solves the first line for lambda, with one small least-squares system
+   * per variable. It then tests S by a sparse Cholesky factorization of
+   * S + epsilon I. See "Safe and Smooth: Certified Continuous-Time Range-Only
+   * Localization," Eqs. 10-12, https://arxiv.org/abs/2209.04266.
+   *
+   * Passing is not a proof: the tolerances are absolute, so a wrong candidate
+   * can pass if the costs are badly scaled. Failing is inconclusive: redundant
+   * constraints allow several lambda, and only the shortest one is tried.
+   *
+   * @param candidate Vector or one-column Matrix value for every variable.
+   * @param tolerances One tolerance per check.
+   * @throws std::invalid_argument if the problem has inequality constraints,
+   * constraints that are not quadratic, costs other than QpCost, or matrix
+   * variables.
+   */
+  QcqpCertificate certify(
+      const Values& candidate,
+      const QcqpCertificateTolerances& tolerances = {}) const;
 
  private:
   /// Only an unmodified, opted-in matrix lowering supports larger ranks.

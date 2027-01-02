@@ -49,6 +49,8 @@ using namespace gtsam;
 //    D>=N Stiefel track, right-O(D) gauge, and supported factor boundary.
 // 4. QcqpConstraintInsertionFixture and QcqpExtractionFixture document the
 //    conversion and best-effort recovery contracts.
+// 5. QcqpCertificateFixture checks certify() on a problem small enough to solve
+//    by hand.
 
 /* ************************************************************************* */
 namespace RowSpaceQpCostFixture {
@@ -1967,6 +1969,331 @@ TEST(QcqpProblem, FromQcqpValueRequiresExactDimensions) {
 }
 
 }  // namespace QcqpExtractionFixture
+
+/* ************************************************************************* */
+// Find the point x of the unit circle that is closest to (2, 0): minimize
+// 0.5 |x - (2, 0)|^2 subject to x' x = 1. The solution is (1, 0). The farthest
+// point (-1, 0) is a wrong candidate that certify must tell apart.
+namespace QcqpCertificateFixture {
+
+const Key x = Symbol('x', 0), y = Symbol('y', 0);
+
+// The cost is 0.5 k |x - target|^2.
+QcqpProblem ClosestPointOnCircle(const Vector2& target = Vector2(2.0, 0.0),
+                                 double k = 1.0) {
+  QcqpProblem problem;
+  problem.addCost(
+      QpCost(HessianFactor(x, k * I_2x2, k * target, k * target.dot(target))));
+  problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0));
+  return problem;
+}
+
+Values Point(double first, double second) {
+  Values values;
+  values.insert(x, Vector(Vector2(first, second)));
+  return values;
+}
+
+// (1, 0) is on the circle, and (1.1, 0) violates x' x = 1 by 1.1^2 - 1. Sigma
+// does not change that.
+TEST(QcqpProblem, CertifyMeasuresFeasibility) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const auto onCircle = problem.certify(Point(1.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.0, onCircle.primalResidual, 1e-9);
+  const auto offCircle = problem.certify(Point(1.1, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.21, offCircle.primalResidual, 1e-9);
+
+  QcqpProblem scaled;
+  scaled.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0, 2.0));
+  const auto withSigma = scaled.certify(Point(1.1, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.21, withSigma.primalResidual, 1e-9);
+}
+
+// Inequality constraints are not supported.
+TEST(QcqpProblem, CertifyRejectsInequalities) {
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addConstraint(QuadraticConstraint::LessEqual(x, I_2x2, 4.0));
+  CHECK_EXCEPTION(problem.certify(Point(1.0, 0.0)), std::invalid_argument);
+}
+
+// The gradients of the cost and the constraint are x - (2, 0) and 2 x. They are
+// (-1, 0) and (2, 0) at the closest point, and (-3, 0) and (-2, 0) at the
+// farthest, so lambda is 0.5 and -1.5 and nothing is left. At (0, 1) they are
+// (-2, 1) and (0, 2), so lambda is -0.5 and (-2, 0) is left.
+TEST(QcqpProblem, CertifyFindsMultipliers) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const auto closest = problem.certify(Point(1.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.5, closest.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, closest.stationarityResidual, 1e-9);
+  const auto farthest = problem.certify(Point(-1.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(-1.5, farthest.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, farthest.stationarityResidual, 1e-9);
+  const auto side = problem.certify(Point(0.0, 1.0));
+  EXPECT_DOUBLES_EQUAL(-0.5, side.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(2.0, side.stationarityResidual, 1e-9);
+}
+
+// The circle around (1, 0) is x' A x + 2 a' x = 0 with a = (-1, 0), for any A
+// with symmetric part I. Its closest point to (3, 0) is (2, 0), where the
+// gradients are (-1, 0) and (2, 0) again.
+TEST(QcqpProblem, CertifyUsesWholeConstraint) {
+  const Matrix2 A = (Matrix2() << 1.0, 1.0, -1.0, 1.0).finished();
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_2x2, Vector2(3.0, 0.0), 9.0)));
+  problem.addConstraint(
+      QuadraticConstraint::Equal(x, A, Vector2(-1.0, 0.0), 0.0));
+  const auto result = problem.certify(Point(2.0, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.0, result.primalResidual, 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.5, result.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
+}
+
+// Stating the circle twice leaves a choice of multipliers with sum 0.5. The
+// shortest one splits it evenly, whatever the sigmas are.
+TEST(QcqpProblem, CertifyAllowsRedundantConstraints) {
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0, 2.0));
+  const auto result = problem.certify(Point(1.0, 0.0));
+  EXPECT(assert_equal(Vector(Vector2(0.25, 0.25)), result.multipliers, 1e-9));
+  EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
+}
+
+// Multipliers are in the order of the constraints, not of the variables. Here y
+// has no costs, so its multiplier is zero.
+TEST(QcqpProblem, CertifyOrdersMultipliersByConstraint) {
+  QcqpProblem problem(ClosestPointOnCircle().costs(),
+                      NonlinearEqualityConstraints());
+  problem.addConstraint(QuadraticConstraint::Equal(y, I_1x1, 1.0));
+  problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0));
+  Values candidate = Point(1.0, 0.0);
+  candidate.insert(y, Matrix(I_1x1));
+  const auto result = problem.certify(candidate);
+  EXPECT(assert_equal(Vector(Vector2(0.0, 0.5)), result.multipliers, 1e-9));
+  EXPECT_DOUBLES_EQUAL(0.0, result.stationarityResidual, 1e-9);
+}
+
+// Add 0.5 (y - x_1 - 1)^2, which couples x to a scalar y and has a linear term.
+// It vanishes at x = (1, 0), y = 2, so lambda is still 0.5. At y = 5 its
+// gradient is 3 in y and (-3, 0) in x. Lambda cancels the (-4, 0) in x, and the
+// 3 is left. The cost lists y before x, which must not matter.
+TEST(QcqpProblem, CertifyHandlesCoupledCosts) {
+  const Matrix12 minusFirst(-1.0, 0.0);
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addCost(
+      QpCost(JacobianFactor(y, I_1x1, x, minusFirst, Vector1(1.0))));
+  const auto certify = [&](const Values& point, double valueOfY) {
+    Values candidate = point;
+    candidate.insert(y, Vector(Vector1(valueOfY)));
+    return problem.certify(candidate);
+  };
+  const auto solution = certify(Point(1.0, 0.0), 2.0);
+  EXPECT_DOUBLES_EQUAL(0.5, solution.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, solution.stationarityResidual, 1e-9);
+  EXPECT(solution.certified);
+  const auto wrongY = certify(Point(1.0, 0.0), 5.0);
+  EXPECT_DOUBLES_EQUAL(2.0, wrongY.multipliers(0), 1e-9);
+  EXPECT_DOUBLES_EQUAL(3.0, wrongY.stationarityResidual, 1e-9);
+  const auto farthest = certify(Point(-1.0, 0.0), 0.0);
+  EXPECT_DOUBLES_EQUAL(0.0, farthest.stationarityResidual, 1e-9);
+  EXPECT(!farthest.positiveSemidefinite);
+}
+
+// The size and type of a variable are checked even if only a cost uses it.
+TEST(QcqpProblem, CertifyChecksVariables) {
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addCost(QpCost(HessianFactor(y, I_2x2, Vector::Zero(2), 0.0)));
+  Values rightSize = Point(1.0, 0.0), wrongSize = rightSize,
+         wrongType = rightSize;
+  rightSize.insert(y, Vector(Vector2(0.0, 0.0)));
+  EXPECT(problem.certify(rightSize).certified);
+  wrongSize.insert(y, Vector(Vector1(0.0)));
+  CHECK_EXCEPTION(problem.certify(wrongSize), std::invalid_argument);
+  wrongType.insert(y, Vector2(0.0, 0.0));
+  CHECK_EXCEPTION(problem.certify(wrongType), std::invalid_argument);
+}
+
+// Linear constraints and matrix variables are not supported, even if the cost
+// on the matrix has as many coordinates.
+TEST(QcqpProblem, CertifyRejectsLinearConstraintsAndMatrices) {
+  QcqpProblem linear = ClosestPointOnCircle();
+  linear.addConstraint(
+      LinearConstraint::Equal(JacobianFactor(x, I_2x2, Vector2(1.0, 0.0))));
+  CHECK_EXCEPTION(linear.certify(Point(1.0, 0.0)), std::invalid_argument);
+
+  QcqpProblem flattened;
+  flattened.addCost(QpCost(HessianFactor(x, I_4x4, Vector::Zero(4), 0.0)));
+  Values matrix;
+  matrix.insert(x, Matrix(Z_2x2));
+  CHECK_EXCEPTION(flattened.certify(matrix), std::invalid_argument);
+}
+
+// S = I + 2 lambda I is 2 I at the closest point, where lambda is 0.5, and -2 I
+// at the farthest point, where it is -1.5.
+TEST(QcqpProblem, CertifyTestsCertificateMatrix) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  EXPECT(problem.certify(Point(1.0, 0.0)).positiveSemidefinite);
+  EXPECT(!problem.certify(Point(-1.0, 0.0)).positiveSemidefinite);
+}
+
+// A ring of five rotations has zero cost if every step turns by 72 degrees.
+// With steps of 144 degrees it also closes and is stationary, but it is not
+// optimal. Here the costs couple different variables.
+TEST(QcqpProblem, CertifyTestsRing) {
+  const double step = 0.4 * M_PI;
+  const QcqpProblem problem(QcqpRingFixture::RingGraph(5, step));
+  const auto optimum =
+      problem.certify(QcqpRingFixture::RingQcqpValues(5, step, 0.0));
+  EXPECT_DOUBLES_EQUAL(0.0, optimum.stationarityResidual, 1e-9);
+  EXPECT(optimum.positiveSemidefinite);
+  const auto extraTurn =
+      problem.certify(QcqpRingFixture::RingQcqpValues(5, step, step));
+  EXPECT_DOUBLES_EQUAL(0.0, extraTurn.primalResidual, 1e-9);
+  EXPECT_DOUBLES_EQUAL(0.0, extraTurn.stationarityResidual, 1e-9);
+  EXPECT(!extraTurn.positiveSemidefinite);
+}
+
+// Find the rotation R closest to 2 I, which is I. A half turn is stationary
+// too. A solver returns R with small errors, which make the nine redundant
+// constraints on R look independent. That must not change the result.
+TEST(QcqpProblem, CertifyTestsRotation) {
+  const Vector target = 2.0 * qcqpValue(Rot3());
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_9x9, target, target.dot(target))));
+  for (const auto& [A, a, b] : traits<Rot3>::QcqpConstraints<1>()) {
+    problem.addConstraint(QuadraticConstraint::Equal(x, A, a, b));
+  }
+  const auto certify = [&](const Rot3& R) {
+    const Rot3 nearby = R * Rot3::RzRyRx(1e-6, 2e-6, -1e-6);
+    const Vector roundoff = Vector::LinSpaced(9, -1e-9, 1e-9);
+    Values candidate;
+    candidate.insert(x, Vector(qcqpValue(nearby) + roundoff));
+    return problem.certify(candidate);
+  };
+  const auto closest = certify(Rot3());
+  EXPECT_DOUBLES_EQUAL(0.0, closest.stationarityResidual, 1e-5);
+  EXPECT(closest.positiveSemidefinite);
+  const auto halfTurn = certify(Rot3::Rz(M_PI));
+  EXPECT_DOUBLES_EQUAL(0.0, halfTurn.stationarityResidual, 1e-5);
+  EXPECT(!halfTurn.positiveSemidefinite);
+}
+
+// Only costs with an explicit Q are supported.
+TEST(QcqpProblem, CertifyRejectsOtherCosts) {
+  NonlinearFactorGraph prior;
+  prior.addPrior(x, Vector(Vector2(1.0, 0.0)), noiseModel::Unit::Create(2));
+  const QcqpProblem problem(prior, ClosestPointOnCircle().eConstraints());
+  CHECK_EXCEPTION(problem.certify(Point(1.0, 0.0)), std::invalid_argument);
+}
+
+// Every wrong candidate fails the check that is meant to catch it.
+TEST(QcqpProblem, CertifyGivesVerdict) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const QcqpCertificateTolerances tolerances;
+  EXPECT(problem.certify(Point(1.0, 0.0)).certified);
+
+  const auto offCircle = problem.certify(Point(1.1, 0.0));
+  EXPECT(offCircle.primalResidual > tolerances.primalFeasibility);
+  EXPECT(!offCircle.certified);
+  const auto side = problem.certify(Point(0.0, 1.0));
+  EXPECT(side.stationarityResidual > tolerances.stationarity);
+  EXPECT(!side.certified);
+  const auto farthest = problem.certify(Point(-1.0, 0.0));
+  EXPECT(!farthest.positiveSemidefinite);
+  EXPECT(!farthest.certified);
+}
+
+// Each tolerance moves the limit of its own check. The violation at (1.1, 0) is
+// 0.21, the gradient left at (0, 1) is 2, and S at (-1, 0) is -2 I.
+TEST(QcqpProblem, CertifyUsesTolerances) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const auto certified = [&](const Values& candidate, double primalFeasibility,
+                             double stationarity, double dualFeasibility) {
+    return problem
+        .certify(candidate, {primalFeasibility, stationarity, dualFeasibility})
+        .certified;
+  };
+  EXPECT(!certified(Point(1.1, 0.0), 0.20, 1e-4, 1e-6));
+  EXPECT(certified(Point(1.1, 0.0), 0.22, 1e-4, 1e-6));
+  EXPECT(!certified(Point(0.0, 1.0), 1e-5, 1.9, 1e-6));
+  EXPECT(certified(Point(0.0, 1.0), 1e-5, 2.1, 1e-6));
+  EXPECT(!certified(Point(-1.0, 0.0), 1e-5, 1e-4, 1.9));
+  EXPECT(certified(Point(-1.0, 0.0), 1e-5, 1e-4, 2.1));
+}
+
+// Minimize 0.5 |x - (2, 2)|^2 subject to x_1^2 = 1 and d x_2^2 = d. At the
+// solution (1, 1) the gradients are (-1, -1) for the cost, and (2, 0) and
+// (0, 2 d) for the constraints. For d = 1e-5 the default tolerance ignores the
+// last one, which leaves a 1. A smaller tolerance finds both multipliers.
+TEST(QcqpProblem, CertifyUsesRankTolerance) {
+  const double d = 1e-5;
+  QcqpProblem problem;
+  problem.addCost(QpCost(HessianFactor(x, I_2x2, Vector2(2.0, 2.0), 8.0)));
+  problem.addConstraint(QuadraticConstraint::Equal(
+      x, Vector2(1.0, 0.0).asDiagonal().toDenseMatrix(), 1.0));
+  problem.addConstraint(QuadraticConstraint::Equal(
+      x, Vector2(0.0, d).asDiagonal().toDenseMatrix(), d));
+  const auto ignored = problem.certify(Point(1.0, 1.0));
+  EXPECT_DOUBLES_EQUAL(1.0, ignored.stationarityResidual, 1e-9);
+  EXPECT(!ignored.certified);
+  QcqpCertificateTolerances tolerances;
+  tolerances.rank = 1e-6;
+  const auto found = problem.certify(Point(1.0, 1.0), tolerances);
+  EXPECT(assert_equal(Vector(Vector2(0.5, 0.5 / d)), found.multipliers, 1e-6));
+  EXPECT(found.certified);
+}
+
+// Without constraints, the minimum of the cost is certified. A candidate with a
+// NaN is never certified, even where only a cost sees it.
+TEST(QcqpProblem, CertifyRejectsNan) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT(!ClosestPointOnCircle().certify(Point(nan, 0.0)).certified);
+
+  const Vector zero = Vector::Zero(7);
+  QcqpProblem unconstrained;
+  unconstrained.addCost(QpCost(HessianFactor(x, I_7x7, zero, 0.0)));
+  Values minimum;
+  minimum.insert(x, zero);
+  EXPECT(unconstrained.certify(minimum).certified);
+  for (int i = 0; i < 7; ++i) {
+    Vector value = zero;
+    value(i) = nan;
+    Values candidate;
+    candidate.insert(x, value);
+    EXPECT(!unconstrained.certify(candidate).certified);
+  }
+}
+
+// The tolerances are absolute, so a tiny cost can hide a wrong solution. With
+// 0.5 k |x - (1, 0)|^2, S at the farthest point (-1, 0) is -k I. This passes
+// the default tolerance of 1e-6 for k = 5e-7, but not for k = 1.
+TEST(QcqpProblem, CertifyCanMissTinyCurvature) {
+  const Vector2 target(1.0, 0.0);
+  const Values farthest = Point(-1.0, 0.0);
+  EXPECT(!ClosestPointOnCircle(target).certify(farthest).certified);
+  const QcqpProblem tiny = ClosestPointOnCircle(target, 5e-7);
+  EXPECT(tiny.certify(farthest).certified);
+  EXPECT(!tiny.certify(farthest, {1e-5, 1e-4, 1e-7}).certified);
+}
+
+// Add 0.5 k (y - 5e7)^2 with k = 1e-12 to a solved problem. At y = 0 its
+// gradient is only 5e-5, which passes the default tolerance of 1e-4, but moving
+// to y = 5e7 would save 1250.
+TEST(QcqpProblem, CertifyCanMissTinyGradient) {
+  const double k = 1e-12, target = 5e7;
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addCost(QpCost(
+      HessianFactor(y, k * I_1x1, Vector1(k * target), k * target * target)));
+  Values candidate = Point(1.0, 0.0), optimum = candidate;
+  candidate.insert(y, Vector(Vector1(0.0)));
+  optimum.insert(y, Vector(Vector1(target)));
+  const double savings =
+      problem.costs().error(candidate) - problem.costs().error(optimum);
+  EXPECT_DOUBLES_EQUAL(1250.0, savings, 1e-6);
+  EXPECT(problem.certify(candidate).certified);
+  EXPECT(!problem.certify(candidate, {1e-5, 1e-5, 1e-6}).certified);
+}
+
+}  // namespace QcqpCertificateFixture
 
 /* ************************************************************************* */
 int main() {
