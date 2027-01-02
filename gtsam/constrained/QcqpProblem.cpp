@@ -219,7 +219,9 @@ void QcqpProblem::addConstraint(const QuadraticConstraint& constraint) {
 }
 
 /* ************************************************************************* */
-QcqpCertificate QcqpProblem::certify(const Values& candidate) const {
+QcqpCertificate QcqpProblem::certify(
+    const Values& candidate,
+    const QcqpCertificateTolerances& tolerances) const {
   if (!ineqConstraints_.empty()) {
     throw std::invalid_argument(
         "QcqpProblem::certify: inequality constraints are not supported.");
@@ -250,7 +252,12 @@ QcqpCertificate QcqpProblem::certify(const Values& candidate) const {
   // 3. Curvature: S = Q + sum_m lambda_m (A_m + A_m') has no negative
   // eigenvalue.
   const auto S = buildCertificateMatrix(*this, x, result.multipliers);
-  result.positiveSemidefinite = isPositiveSemidefinite(S, 1e-6);
+  result.positiveSemidefinite =
+      isPositiveSemidefinite(S, tolerances.dualFeasibility);
+
+  result.certified = result.primalResidual <= tolerances.primalFeasibility &&
+                     result.stationarityResidual <= tolerances.stationarity &&
+                     result.positiveSemidefinite;
   return result;
 }
 

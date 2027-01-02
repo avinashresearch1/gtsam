@@ -241,6 +241,17 @@ Values extractQcqpValues(const Values& qcqpValues) {
   return typedValues;
 }
 
+/// Tolerances of the checks in QcqpProblem::certify, all absolute.
+struct QcqpCertificateTolerances {
+  /// Largest constraint violation that counts as feasible.
+  double primalFeasibility = 1e-5;
+  /// Largest gradient entry that counts as zero. Levenberg-Marquardt may need
+  /// tighter error tolerances than its defaults, such as 1e-9, to reach it.
+  double stationarity = 1e-4;
+  /// Shift epsilon in the test of S. Eigenvalues down to -epsilon pass.
+  double dualFeasibility = 1e-6;
+};
+
 /// Result of QcqpProblem::certify, which explains the symbols.
 struct QcqpCertificate {
   /// Largest absolute value of x' A_m x + 2 a_m' x - b_m.
@@ -251,6 +262,8 @@ struct QcqpCertificate {
   double stationarityResidual = 0.0;
   /// Whether the Cholesky factorization of S + epsilon I succeeded.
   bool positiveSemidefinite = false;
+  /// Whether all checks passed. This is a numerical result, not a proof.
+  bool certified = false;
 };
 
 /**
@@ -327,12 +340,19 @@ class GTSAM_EXPORT QcqpProblem : public ConstrainedOptProblem {
    * S + epsilon I. See "Safe and Smooth: Certified Continuous-Time Range-Only
    * Localization," Eqs. 10-12, https://arxiv.org/abs/2209.04266.
    *
+   * Passing is not a proof: the tolerances are absolute, so a wrong candidate
+   * can pass if the costs are badly scaled. Failing is inconclusive: redundant
+   * constraints allow several lambda, and only the shortest one is tried.
+   *
    * @param candidate Vector or one-column Matrix value for every variable.
+   * @param tolerances One tolerance per check.
    * @throws std::invalid_argument if the problem has inequality constraints,
    * constraints that are not quadratic, costs other than QpCost, or matrix
    * variables.
    */
-  QcqpCertificate certify(const Values& candidate) const;
+  QcqpCertificate certify(
+      const Values& candidate,
+      const QcqpCertificateTolerances& tolerances = {}) const;
 
  private:
   /// Only an unmodified, opted-in matrix lowering supports larger ranks.

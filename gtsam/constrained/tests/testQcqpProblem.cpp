@@ -1978,10 +1978,12 @@ namespace QcqpCertificateFixture {
 
 const Key x = Symbol('x', 0), y = Symbol('y', 0);
 
-QcqpProblem ClosestPointOnCircle() {
-  const Vector2 target(2.0, 0.0);
+// The cost is 0.5 k |x - target|^2.
+QcqpProblem ClosestPointOnCircle(const Vector2& target = Vector2(2.0, 0.0),
+                                 double k = 1.0) {
   QcqpProblem problem;
-  problem.addCost(QpCost(HessianFactor(x, I_2x2, target, target.dot(target))));
+  problem.addCost(
+      QpCost(HessianFactor(x, k * I_2x2, k * target, k * target.dot(target))));
   problem.addConstraint(QuadraticConstraint::Equal(x, I_2x2, 1.0));
   return problem;
 }
@@ -2141,6 +2143,92 @@ TEST(QcqpProblem, CertifyRejectsOtherCosts) {
   prior.addPrior(x, Vector(Vector2(1.0, 0.0)), noiseModel::Unit::Create(2));
   const QcqpProblem problem(prior, ClosestPointOnCircle().eConstraints());
   CHECK_EXCEPTION(problem.certify(Point(1.0, 0.0)), std::invalid_argument);
+}
+
+// Every wrong candidate fails the check that is meant to catch it.
+TEST(QcqpProblem, CertifyGivesVerdict) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const QcqpCertificateTolerances tolerances;
+  EXPECT(problem.certify(Point(1.0, 0.0)).certified);
+
+  const auto offCircle = problem.certify(Point(1.1, 0.0));
+  EXPECT(offCircle.primalResidual > tolerances.primalFeasibility);
+  EXPECT(!offCircle.certified);
+  const auto side = problem.certify(Point(0.0, 1.0));
+  EXPECT(side.stationarityResidual > tolerances.stationarity);
+  EXPECT(!side.certified);
+  const auto farthest = problem.certify(Point(-1.0, 0.0));
+  EXPECT(!farthest.positiveSemidefinite);
+  EXPECT(!farthest.certified);
+}
+
+// Each tolerance moves the limit of its own check. The violation at (1.1, 0) is
+// 0.21, the gradient left at (0, 1) is 2, and S at (-1, 0) is -2 I.
+TEST(QcqpProblem, CertifyUsesTolerances) {
+  const QcqpProblem problem = ClosestPointOnCircle();
+  const auto certified = [&](const Values& candidate, double primalFeasibility,
+                             double stationarity, double dualFeasibility) {
+    return problem
+        .certify(candidate, {primalFeasibility, stationarity, dualFeasibility})
+        .certified;
+  };
+  EXPECT(!certified(Point(1.1, 0.0), 0.20, 1e-4, 1e-6));
+  EXPECT(certified(Point(1.1, 0.0), 0.22, 1e-4, 1e-6));
+  EXPECT(!certified(Point(0.0, 1.0), 1e-5, 1.9, 1e-6));
+  EXPECT(certified(Point(0.0, 1.0), 1e-5, 2.1, 1e-6));
+  EXPECT(!certified(Point(-1.0, 0.0), 1e-5, 1e-4, 1.9));
+  EXPECT(certified(Point(-1.0, 0.0), 1e-5, 1e-4, 2.1));
+}
+
+// Without constraints, the minimum of the cost is certified. A candidate with a
+// NaN is never certified, even where only a cost sees it.
+TEST(QcqpProblem, CertifyRejectsNan) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT(!ClosestPointOnCircle().certify(Point(nan, 0.0)).certified);
+
+  const Vector zero = Vector::Zero(7);
+  QcqpProblem unconstrained;
+  unconstrained.addCost(QpCost(HessianFactor(x, I_7x7, zero, 0.0)));
+  Values minimum;
+  minimum.insert(x, zero);
+  EXPECT(unconstrained.certify(minimum).certified);
+  for (int i = 0; i < 7; ++i) {
+    Vector value = zero;
+    value(i) = nan;
+    Values candidate;
+    candidate.insert(x, value);
+    EXPECT(!unconstrained.certify(candidate).certified);
+  }
+}
+
+// The tolerances are absolute, so a tiny cost can hide a wrong solution. With
+// 0.5 k |x - (1, 0)|^2, S at the farthest point (-1, 0) is -k I. This passes
+// the default tolerance of 1e-6 for k = 5e-7, but not for k = 1.
+TEST(QcqpProblem, CertifyCanMissTinyCurvature) {
+  const Vector2 target(1.0, 0.0);
+  const Values farthest = Point(-1.0, 0.0);
+  EXPECT(!ClosestPointOnCircle(target).certify(farthest).certified);
+  const QcqpProblem tiny = ClosestPointOnCircle(target, 5e-7);
+  EXPECT(tiny.certify(farthest).certified);
+  EXPECT(!tiny.certify(farthest, {1e-5, 1e-4, 1e-7}).certified);
+}
+
+// Add 0.5 k (y - 5e7)^2 with k = 1e-12 to a solved problem. At y = 0 its
+// gradient is only 5e-5, which passes the default tolerance of 1e-4, but moving
+// to y = 5e7 would save 1250.
+TEST(QcqpProblem, CertifyCanMissTinyGradient) {
+  const double k = 1e-12, target = 5e7;
+  QcqpProblem problem = ClosestPointOnCircle();
+  problem.addCost(QpCost(
+      HessianFactor(y, k * I_1x1, Vector1(k * target), k * target * target)));
+  Values candidate = Point(1.0, 0.0), optimum = candidate;
+  candidate.insert(y, Vector(Vector1(0.0)));
+  optimum.insert(y, Vector(Vector1(target)));
+  const double savings =
+      problem.costs().error(candidate) - problem.costs().error(optimum);
+  EXPECT_DOUBLES_EQUAL(1250.0, savings, 1e-6);
+  EXPECT(problem.certify(candidate).certified);
+  EXPECT(!problem.certify(candidate, {1e-5, 1e-5, 1e-6}).certified);
 }
 
 }  // namespace QcqpCertificateFixture
